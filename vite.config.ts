@@ -31,7 +31,7 @@ export default defineConfig(async ({ mode, command }) => {
   if (command === 'serve') {
     plugins.push(
       devServer({
-        adapter: await cloudflareAdapter(),
+        adapter: await cloudflareAdapter({ proxy: { remoteBindings: mode !== 'rivets' } }),
         entry: './src/index.ts',
       }),
     );

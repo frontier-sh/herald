@@ -1,0 +1,16 @@
+[scripts]
+setup = "npm ci --include=dev && npm run db:migrate"
+
+[scripts.run.dev]
+command = 'npm run dev -- --mode rivets --host 127.0.0.1 --port "$RIVETS_PORT" --strictPort'
+preview = true
+default = true
+
+[scripts.run.build]
+command = "npm run build"
+
+[scripts.run.test]
+command = "npm test"
+
+[scripts.run.typecheck]
+command = "npm run typecheck"
