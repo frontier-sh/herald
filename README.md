@@ -344,7 +344,9 @@ When a new Herald version ships, pull it into your copy with one command:
 npm run update
 ```
 
-This fetches the latest from `frontier-sh/herald`, merges it into a `sync/upstream` branch, pushes it, and opens a pull request (using your GitHub CLI login — if `gh` isn't installed it prints a compare link instead). Because your repo is kept byte-identical to upstream, the merge is a clean fast-forward. Review the PR, merge it, and Workers Builds redeploys automatically.
+This fetches the latest from `frontier-sh/herald`, merges it into a `sync/upstream` branch, pushes it, and opens a pull request (using your GitHub CLI login — if `gh` isn't installed it prints a compare link instead). Review the PR, merge it, and Workers Builds redeploys automatically.
+
+Your own changes (a renamed worker or resources, a `database_id`, `BASE_URL`) are kept: the script merges from the upstream commit your copy last matched, and records the commit it synced to in `.herald-upstream`, so this works on the first sync from the template and after squash-merged sync PRs. If your changes and upstream's touch the same lines, it stops so you can resolve them on the `sync/upstream` branch. Pass `npm run update -- --auto-resolve` to take upstream's side of those lines instead; the PR then lists the files affected.
 
 Requirements: a local clone of your repo and an authenticated [GitHub CLI](https://cli.github.com/) (`gh auth login`). To point at a different upstream, set `HERALD_UPSTREAM` (and optionally `HERALD_UPSTREAM_BRANCH`) when running, e.g. `HERALD_UPSTREAM=https://github.com/me/herald.git npm run update`.
 

@@ -157,3 +157,21 @@ export async function listInstallationRepositoriesForUser(
   const data = (await res.json()) as { repositories: InstallationRepo[] };
   return data.repositories;
 }
+
+// Lists installations of this App that the user can access, using a
+// user-to-server token (which only ever sees this App's installations).
+// GET /user/installations
+export async function listUserInstallations(
+  accessToken: string,
+): Promise<number[] | null> {
+  const res = await fetch(`${GITHUB_API}/user/installations?per_page=100`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': USER_AGENT,
+    },
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { installations: { id: number }[] };
+  return data.installations.map((i) => i.id);
+}

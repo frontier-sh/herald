@@ -12,6 +12,10 @@ import {
   generateSessionSecret,
 } from '../services/github-app';
 import { SetupStart, SetupInstall, SetupError } from '../views/pages/setup-wizard';
+import {
+  PENDING_INSTALLATION_COOKIE,
+  parseInstallationId,
+} from '../services/installation';
 
 const setup = new Hono<{ Bindings: Bindings }>();
 
@@ -96,9 +100,11 @@ setup.get('/callback', async (c) => {
 // GitHub redirects here after the App is installed (manifest setup_url).
 // Query: ?installation_id=…&setup_action=install
 //
-// We record the installation and hand off to /admin/login. The access-gating
-// repo is chosen during that first login (which already obtains a user token),
-// so no separate OAuth dance is needed here.
+// Anyone can request this URL, so the installation_id is untrusted. On the
+// first install there's nothing to protect yet and it's stored directly, so
+// /auth is reachable. After that (a reinstall, or someone sending a bogus ID)
+// it's only offered to the next admin login in a cookie, and stored once the
+// user's GitHub token proves it's genuine (see services/installation.ts).
 
 setup.get('/installed', async (c) => {
   const cfg = await getAppConfig(c.env.DB);
@@ -106,16 +112,25 @@ setup.get('/installed', async (c) => {
     return c.redirect('/setup');
   }
 
-  const installationIdStr = c.req.query('installation_id');
-  const installationId = installationIdStr ? Number(installationIdStr) : null;
-  if (!installationId || Number.isNaN(installationId)) {
+  const installationId = parseInstallationId(c.req.query('installation_id'));
+  if (!installationId) {
     return c.html(
       <SetupError message="GitHub did not return an installation_id." />,
       400,
     );
   }
 
-  await setInstallationId(c.env.DB, installationId);
+  if (!cfg.installation_id) {
+    await setInstallationId(c.env.DB, installationId);
+  } else if (installationId !== cfg.installation_id) {
+    setCookie(c, PENDING_INSTALLATION_COOKIE, String(installationId), {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'Lax',
+      path: '/auth',
+      maxAge: 600,
+    });
+  }
   return c.redirect('/admin/login');
 });
 
