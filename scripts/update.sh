@@ -200,18 +200,21 @@ if [ -n "$OVERRIDDEN" ]; then
 $(echo "$OVERRIDDEN" | sed 's/^/> - `/; s/$/`/')"
 fi
 
+# Your repo, from origin. Passed to gh explicitly: gh otherwise prefers a remote
+# named "upstream", which would point it at Herald itself.
+REMOTE_URL="$(git remote get-url origin)"
+SLUG="$(echo "$REMOTE_URL" | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')"
+
 if command -v gh >/dev/null 2>&1; then
-  EXISTING="$(gh pr list --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open --json number -q '.[0].number' 2>/dev/null || true)"
+  EXISTING="$(gh pr list --repo "$SLUG" --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open --json number -q '.[0].number' 2>/dev/null || true)"
   if [ -n "$EXISTING" ]; then
-    gh pr edit "$EXISTING" --body "$BODY" >/dev/null
+    gh pr edit "$EXISTING" --repo "$SLUG" --body "$BODY" >/dev/null
     echo "Updated existing PR #$EXISTING."
-    gh pr view "$EXISTING" --web >/dev/null 2>&1 || true
+    gh pr view "$EXISTING" --repo "$SLUG" --web >/dev/null 2>&1 || true
   else
-    gh pr create --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$TITLE" --body "$BODY"
+    gh pr create --repo "$SLUG" --base "$BASE_BRANCH" --head "$SYNC_BRANCH" --title "$TITLE" --body "$BODY"
   fi
 else
-  REMOTE_URL="$(git remote get-url origin)"
-  SLUG="$(echo "$REMOTE_URL" | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')"
   echo
   echo "Pushed $SYNC_BRANCH. Install the GitHub CLI (https://cli.github.com) to open PRs automatically,"
   echo "or open one here:"
