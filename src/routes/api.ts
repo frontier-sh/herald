@@ -43,7 +43,21 @@ import {
 import { listSections, getOrCreateSection } from '../services/sections';
 import { enqueueAISummarization } from '../services/ai';
 import { purgePublicCache, purgeReleasePages } from '../services/cache';
-import type { Category, EntryStatus, ReleaseStatus } from '../db/schema';
+import {
+  API_IMAGE_TYPES,
+  CONTENT_IMAGE_MAX_BYTES,
+  uploadContentImage,
+} from '../services/images';
+import { sniffImageType } from '../services/image-dimensions';
+import {
+  mediaFromPayload,
+  recordAppImage,
+  setEntryMedia,
+  withAbsoluteMedia,
+} from '../services/media';
+import { getSetting } from '../services/settings';
+import { BASE_URL_SETTING } from '../middleware/base-url';
+import type { Category, EntryMedia, EntryStatus, ReleaseStatus } from '../db/schema';
 
 /**
  * Every request to /api is authenticated by an API key, and every API key
@@ -60,6 +74,54 @@ const api = new Hono<ApiEnv>();
 function baseUrlFor(c: Context<ApiEnv>): string {
   const url = new URL(c.req.url);
   return c.env.BASE_URL || `${url.protocol}//${url.host}`;
+}
+
+/**
+ * Origin that public image URLs are built on. Images are served at the site
+ * root (`/images/<key>`), whatever the app's base path.
+ */
+function publicOrigin(c: Context<ApiEnv>): string {
+  try {
+    return new URL(baseUrlFor(c)).origin;
+  } catch {
+    return new URL(c.req.url).origin;
+  }
+}
+
+/**
+ * Every origin this Herald answers on, for recognising its own image URLs in
+ * a `media` payload: the request's, the configured BASE_URL, and the origin
+ * recorded from earlier admin/API traffic.
+ */
+async function heraldOrigins(c: Context<ApiEnv>): Promise<string[]> {
+  const stored = await getSetting(c.env.DB, BASE_URL_SETTING);
+  return [new URL(c.req.url).origin, c.env.BASE_URL, stored ?? ''].filter(Boolean);
+}
+
+/** Validate a `media` payload for the calling key's app. */
+async function resolveMediaPayload(c: Context<ApiEnv>, raw: unknown, field = 'media') {
+  return mediaFromPayload(
+    c.env.DB,
+    c.env.IMAGE_STORE,
+    c.get('apiKeyAppId'),
+    raw,
+    await heraldOrigins(c),
+    field,
+  );
+}
+
+/** An entry as the API returns it: media URLs absolute. */
+function presentEntry<T extends { media?: EntryMedia[] }>(c: Context<ApiEnv>, entry: T): T {
+  return withAbsoluteMedia(entry, publicOrigin(c));
+}
+
+/** A release as the API returns it: its entries' media URLs absolute. */
+function presentRelease<T extends { entries?: { media?: EntryMedia[] }[] }>(
+  c: Context<ApiEnv>,
+  release: T,
+): T {
+  if (!release.entries) return release;
+  return { ...release, entries: release.entries.map((e) => presentEntry(c, e)) };
 }
 
 /** Purge the per-release public pages of the calling key's app. */
@@ -83,7 +145,9 @@ api.use('/*', apiKeyAuth);
 api.use('/*', async (c, next) => {
   await next();
   const method = c.req.method;
-  if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+  // An image upload changes no page, so it purges nothing.
+  const isImageUpload = new URL(c.req.url).pathname.endsWith('/images');
+  if (!isImageUpload && (method === 'POST' || method === 'PUT' || method === 'DELETE')) {
     const status = c.res.status;
     if (status >= 200 && status < 400) {
       const baseUrl = baseUrlFor(c);
@@ -111,10 +175,19 @@ api.post('/entries', async (c) => {
       source?: string;
       source_metadata?: string;
       commit_sha?: string;
+      media?: unknown;
     }>();
 
     if (!body.title) {
       return c.json({ error: 'title is required' }, 400);
+    }
+
+    // Validated before anything is written, so a bad image URL creates nothing.
+    let media: EntryMedia[] = [];
+    if (body.media !== undefined) {
+      const resolved = await resolveMediaPayload(c, body.media);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      media = resolved.value;
     }
 
     let sectionId: number | null = null;
@@ -132,6 +205,10 @@ api.post('/entries', async (c) => {
       source_metadata: body.source_metadata,
       commit_sha: body.commit_sha?.trim() || undefined,
     });
+    if (media.length > 0) {
+      await setEntryMedia(c.env.DB, entry.id, media);
+      entry.media = media;
+    }
 
     // Auto-publish entries received via the API when the setting is on — but
     // never before AI has rewritten them (see below). Both switches are per-app.
@@ -153,7 +230,7 @@ api.post('/entries', async (c) => {
       c.executionCtx.waitUntil(notifyEntryPublished(c.env, entry.id));
     }
 
-    return c.json(entry, 201);
+    return c.json(presentEntry(c, entry), 201);
   } catch (err) {
     return c.json({ error: 'Failed to create entry' }, 500);
   }
@@ -165,7 +242,7 @@ api.get('/entries', async (c) => {
     const status = c.req.query('status') as EntryStatus | undefined;
     const category = c.req.query('category') as Category | undefined;
     const entries = await listEntries(c.env.DB, appId, { status, category });
-    return c.json(entries);
+    return c.json(entries.map((e) => presentEntry(c, e)));
   } catch (err) {
     return c.json({ error: 'Failed to list entries' }, 500);
   }
@@ -181,7 +258,7 @@ api.get('/entries/:id', async (c) => {
     const entry = await getEntry(c.env.DB, appId, id);
     if (!entry) return c.json({ error: 'Entry not found' }, 404);
 
-    return c.json(entry);
+    return c.json(presentEntry(c, entry));
   } catch (err) {
     return c.json({ error: 'Failed to get entry' }, 500);
   }
@@ -193,14 +270,28 @@ api.put('/entries/:id', async (c) => {
     const id = parseInt(c.req.param('id'), 10);
     if (isNaN(id)) return c.json({ error: 'Invalid ID' }, 400);
 
-    const body = await c.req.json();
-    const entry = await updateEntry(c.env.DB, appId, id, body);
+    const { media: rawMedia, ...body } = await c.req.json<Record<string, unknown>>();
+
+    // `media` replaces the whole list when present and is left alone when
+    // omitted. It's validated before the update so a bad URL changes nothing.
+    let media: EntryMedia[] | undefined;
+    if (rawMedia !== undefined) {
+      const resolved = await resolveMediaPayload(c, rawMedia);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      media = resolved.value;
+    }
+
+    let entry = await updateEntry(c.env.DB, appId, id, body);
     if (!entry) return c.json({ error: 'Entry not found' }, 404);
+    if (media !== undefined) {
+      await setEntryMedia(c.env.DB, id, media);
+      entry = { ...entry, media };
+    }
 
     const versions = await getReleaseVersionsForEntry(c.env.DB, id);
     c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, versions));
 
-    return c.json(entry);
+    return c.json(presentEntry(c, entry));
   } catch (err) {
     return c.json({ error: 'Failed to update entry' }, 500);
   }
@@ -236,9 +327,78 @@ api.post('/entries/:id/publish', async (c) => {
     const versions = await getReleaseVersionsForEntry(c.env.DB, id);
     c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, versions));
 
-    return c.json(entry);
+    return c.json(presentEntry(c, entry));
   } catch (err) {
     return c.json({ error: 'Failed to publish entry' }, 500);
+  }
+});
+
+// ─── Images ───────────────────────────────────────────────
+//
+// Upload an image to attach to entries as `media`. The body is the raw image
+// bytes (Content-Type image/png, image/jpeg or image/webp) or a multipart form
+// with a `file` field. Images are content-addressed, so the same bytes always
+// return the same URL. The upload is recorded against the key's app, and only
+// that app's entries can then reference it.
+
+api.post('/images', async (c) => {
+  try {
+    const appId = c.get('apiKeyAppId');
+    const contentType = (c.req.header('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    const allowed: readonly string[] = API_IMAGE_TYPES;
+    const tooLarge = () =>
+      c.json(
+        { error: `Image too large. Maximum: ${CONTENT_IMAGE_MAX_BYTES / (1024 * 1024)}MB.` },
+        413,
+      );
+
+    let file: File;
+    if (contentType === 'multipart/form-data') {
+      const body = await c.req.parseBody();
+      const field = body['file'];
+      if (!(field instanceof File)) {
+        return c.json({ error: 'multipart upload needs a `file` field' }, 400);
+      }
+      file = field;
+    } else if (allowed.includes(contentType)) {
+      // Refuse an oversized body before reading it when the size is declared.
+      const declared = Number(c.req.header('Content-Length'));
+      if (declared > CONTENT_IMAGE_MAX_BYTES) return tooLarge();
+      file = new File([await c.req.arrayBuffer()], 'upload', { type: contentType });
+    } else {
+      return c.json(
+        { error: `Unsupported Content-Type. Send ${API_IMAGE_TYPES.join(', ')} or multipart/form-data.` },
+        415,
+      );
+    }
+
+    if (!allowed.includes(file.type)) {
+      return c.json({ error: `Unsupported image type. Allowed: ${API_IMAGE_TYPES.join(', ')}.` }, 415);
+    }
+    if (file.size === 0) return c.json({ error: 'Image is empty' }, 400);
+    if (file.size > CONTENT_IMAGE_MAX_BYTES) return tooLarge();
+
+    // The declared type is only a claim; the bytes have to agree with it.
+    const head = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+    if (sniffImageType(head) !== file.type) {
+      return c.json({ error: `The uploaded bytes are not a valid ${file.type} image` }, 400);
+    }
+
+    const result = await uploadContentImage(c.env.IMAGES, c.env.IMAGE_STORE, file);
+    if ('error' in result) return c.json({ error: result.error }, 400);
+
+    await recordAppImage(c.env.DB, appId, result.key);
+
+    const response: { url: string; width?: number; height?: number } = {
+      url: `${publicOrigin(c)}${result.url}`,
+    };
+    if (result.width && result.height) {
+      response.width = result.width;
+      response.height = result.height;
+    }
+    return c.json(response);
+  } catch (err) {
+    return c.json({ error: 'Failed to upload image' }, 500);
   }
 });
 
@@ -299,7 +459,7 @@ api.get('/releases/:id', async (c) => {
     const release = await getRelease(c.env.DB, appId, id);
     if (!release) return c.json({ error: 'Release not found' }, 404);
 
-    return c.json(release);
+    return c.json(presentRelease(c, release));
   } catch (err) {
     return c.json({ error: 'Failed to get release' }, 500);
   }
@@ -330,7 +490,7 @@ api.put('/releases/:id', async (c) => {
     if (before) versions.add(before.version);
     c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, [...versions]));
 
-    return c.json(release);
+    return c.json(presentRelease(c, release));
   } catch (err) {
     return c.json({ error: 'Failed to update release' }, 500);
   }
@@ -372,7 +532,7 @@ api.post('/releases/:id/publish', async (c) => {
 
     c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, [release.version]));
 
-    return c.json(release);
+    return c.json(presentRelease(c, release));
   } catch (err) {
     return c.json({ error: 'Failed to publish release' }, 500);
   }
@@ -501,11 +661,26 @@ api.post('/webhook', async (c) => {
         // The commits `content` was auto-built from, each with its changed
         // files. Sent by the GitHub Action; used to apply ignored paths.
         commits?: unknown;
+        media?: unknown;
       }>;
     }>();
 
     if (!body.entries || !Array.isArray(body.entries)) {
       return c.json({ error: 'entries array is required' }, 400);
+    }
+
+    // Every entry's media is validated before any entry is created, so one bad
+    // image URL rejects the whole batch instead of leaving half of it behind.
+    const mediaByIndex: EntryMedia[][] = [];
+    for (let i = 0; i < body.entries.length; i++) {
+      const raw = body.entries[i]?.media;
+      if (raw === undefined) {
+        mediaByIndex.push([]);
+        continue;
+      }
+      const resolved = await resolveMediaPayload(c, raw, `entries[${i}].media`);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      mediaByIndex.push(resolved.value);
     }
 
     if (body.release !== undefined) {
@@ -543,7 +718,7 @@ api.post('/webhook', async (c) => {
 
     const created = [];
     const skipped: Array<{ title: string; reason: 'ignored_paths'; ignored_commits: number }> = [];
-    for (const rawItem of body.entries) {
+    for (const [index, rawItem] of body.entries.entries()) {
       if (!rawItem.title) {
         return c.json({ error: 'Each entry must have a title' }, 400);
       }
@@ -578,6 +753,11 @@ api.post('/webhook', async (c) => {
         source: 'api',
         commit_sha: item.commit_sha?.trim() || undefined,
       });
+      const media = mediaByIndex[index];
+      if (media.length > 0) {
+        await setEntryMedia(c.env.DB, entry.id, media);
+        entry.media = media;
+      }
 
       // Enqueue for AI processing if enabled
       if (aiEnabled === 'true' && entry.content) {
@@ -660,7 +840,14 @@ api.post('/webhook', async (c) => {
       c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, [version]));
     }
 
-    return c.json({ release: releaseResponse, entries: created, skipped }, 201);
+    return c.json(
+      {
+        release: releaseResponse ? presentRelease(c, releaseResponse) : null,
+        entries: created.map((e) => presentEntry(c, e)),
+        skipped,
+      },
+      201,
+    );
   } catch (err) {
     return c.json({ error: 'Failed to process webhook' }, 500);
   }

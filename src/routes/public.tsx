@@ -1,15 +1,15 @@
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import type { Bindings } from '../bindings';
-import { listReleases, getRelease, getReleaseByVersion } from '../services/releases';
-import { listEntries } from '../services/entries';
+import { getRelease, getReleaseByVersion } from '../services/releases';
 import { getAllAppSettings } from '../services/settings';
+import { fetchChangelogData } from '../services/changelog-data';
+import { buildEmbedJson } from '../services/embed-json';
 import { appBasePath } from '../services/apps';
 import { resolveAppFromSlugSegment } from '../services/app-resolver';
 import { generateRSS } from '../services/rss';
-import { effectiveEntryDate, effectiveReleaseDate } from '../services/datetime';
 import { getCachedResponse, cacheResponse } from '../services/cache';
-import type { App, Release, EntryWithSection } from '../db/schema';
+import type { App } from '../db/schema';
 
 import { DEFAULT_FAVICON } from '../views/components/default-favicon';
 import { PublicLayout } from '../views/layouts/public-layout';
@@ -17,10 +17,6 @@ import { EmbedLayout } from '../views/layouts/embed-layout';
 import { Changelog } from '../views/pages/changelog';
 import { ReleaseDetail } from '../views/pages/release-detail';
 import { resolveThemeId } from '../services/themes';
-
-interface ReleaseWithEntries extends Release {
-  entries: EntryWithSection[];
-}
 
 /** The app a public request addresses, resolved once per request. */
 type PublicEnv = { Bindings: Bindings; Variables: { publicApp: App } };
@@ -35,55 +31,6 @@ type PublicHandler = (c: Context<PublicEnv>) => Promise<Response>;
 function requestOrigin(c: Context<PublicEnv>): string {
   const url = new URL(c.req.url);
   return `${url.protocol}//${url.host}`;
-}
-
-// ─── Shared Data Fetching ──────────────────────────────
-
-export async function fetchChangelogData(db: D1Database, appId: number) {
-  const settings = await getAllAppSettings(db, appId);
-  const projectName = settings['project_name'] || 'Changelog';
-  const projectDescription = settings['project_description'] || '';
-
-  const releaseSummaries = await listReleases(db, appId, { status: 'published' });
-
-  const releases: ReleaseWithEntries[] = [];
-  for (const r of releaseSummaries) {
-    const full = await getRelease(db, appId, r.id);
-    if (full) {
-      releases.push(full);
-    }
-  }
-
-  releases.sort((a, b) => {
-    const dateA = a.published_at || a.created_at;
-    const dateB = b.published_at || b.created_at;
-    return new Date(dateB).getTime() - new Date(dateA).getTime();
-  });
-
-  const allPublishedEntries = await listEntries(db, appId, { status: 'published' });
-  const releaseEntryIds = new Set<number>();
-  for (const r of releases) {
-    for (const e of r.entries) {
-      releaseEntryIds.add(e.id);
-    }
-  }
-  const standaloneEntries = allPublishedEntries.filter((e) => !releaseEntryIds.has(e.id));
-
-  const logoKey = settings['logo_image_key'] || '';
-  const faviconKey = settings['favicon_image_key'] || '';
-  const logoUrl = logoKey ? `/images/${logoKey}` : null;
-  const faviconUrl = faviconKey ? `/images/${faviconKey}` : null;
-  const entryGrouping = (settings['entry_grouping'] as 'category' | 'section') || 'category';
-
-  const theme = resolveThemeId(settings['theme']);
-  const primaryColor = settings['primary_color'] || '';
-  const timezone = settings['timezone'] || 'UTC';
-  const dateGrouping = (settings['date_grouping'] as 'day' | 'month') || 'day';
-  const showTitle = settings['show_title'] !== 'false';
-  const showDescription = settings['show_description'] !== 'false';
-  const hideAttribution = settings['hide_attribution'] === 'true';
-
-  return { projectName, projectDescription, releases, standaloneEntries, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
 }
 
 const pub = new Hono<PublicEnv>();
@@ -133,17 +80,34 @@ pub.get('/images/:key', async (c) => {
     ? 'public, max-age=31536000, immutable'
     : 'public, max-age=3600, s-maxage=86400';
 
-  const contentType = object.httpMetadata?.contentType || 'application/octet-stream';
+  let contentType = object.httpMetadata?.contentType || 'application/octet-stream';
+  let body: ReadableStream | null = object.body;
+
+  // `?format=png` serves a PNG copy of a WebP image, for consumers that can't
+  // read WebP (Slack's image block takes PNG, JPEG and GIF only). Falls back
+  // to the stored bytes if the Images binding can't convert it.
+  if (c.req.query('format') === 'png' && contentType === 'image/webp') {
+    try {
+      const converted = await c.env.IMAGES.input(object.body).output({ format: 'image/png' });
+      body = converted.image();
+      contentType = 'image/png';
+    } catch {
+      const again = await c.env.IMAGE_STORE.get(key);
+      if (!again) return c.notFound();
+      body = again.body;
+    }
+  }
 
   const headers = new Headers();
   headers.set('Content-Type', contentType);
   headers.set('Cache-Control', cacheControl);
-  headers.set('ETag', object.httpEtag);
+  // The stored object's ETag describes the stored bytes, not a PNG copy.
+  if (body === object.body) headers.set('ETag', object.httpEtag);
   if (contentType === 'image/svg+xml') {
     headers.set('Content-Security-Policy', "default-src 'none'");
   }
 
-  const response = new Response(object.body, { headers });
+  const response = new Response(body, { headers });
 
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
@@ -320,47 +284,13 @@ const embedJson: PublicHandler = async (c) => {
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
-  const { projectName, projectDescription, releases, standaloneEntries, entryGrouping, timezone, dateGrouping } =
-    await fetchChangelogData(c.env.DB, app.id);
+  const changelog = await fetchChangelogData(c.env.DB, app.id);
 
   const url = new URL(c.req.url);
   const changelogUrl = `${url.protocol}//${url.host}${basePath}`;
-
-  const data = {
-    projectName,
-    projectDescription,
-    changelogUrl,
-    entryGrouping,
-    timezone,
-    dateGrouping,
-    releases: releases.map((r) => ({
-      id: r.id,
-      version: r.version,
-      title: r.title,
-      summary: r.summary,
-      published_at: r.published_at,
-      date: effectiveReleaseDate(r),
-      url: `${changelogUrl}/releases/${encodeURIComponent(r.version)}`,
-      entries: r.entries.map((e) => ({
-        id: e.id,
-        title: e.title,
-        content: e.content,
-        category: e.category,
-        section: e.section_name,
-        published_at: e.published_at,
-        date: effectiveEntryDate(e),
-      })),
-    })),
-    standaloneEntries: standaloneEntries.map((e) => ({
-      id: e.id,
-      title: e.title,
-      content: e.content,
-      category: e.category,
-      section: e.section_name,
-      published_at: e.published_at,
-      date: effectiveEntryDate(e),
-    })),
-  };
+  // Media URLs are made absolute on the request origin (images are served at
+  // the site root), so other sites embedding the JSON can load them.
+  const data = buildEmbedJson(changelog, url.origin, changelogUrl);
 
   const response = c.json(data);
   response.headers.set('Cache-Control', 'public, s-maxage=31536000, stale-while-revalidate=60');

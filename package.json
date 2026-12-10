@@ -10,7 +10,7 @@
     "deploy": "wrangler d1 migrations apply herald-db --remote && wrangler deploy",
     "db:migrate": "wrangler d1 migrations apply herald-db --local",
     "db:migrate:prod": "wrangler d1 migrations apply herald-db --remote",
-    "test": "node --test test/*.test.ts",
+    "test": "node --import ./test/support/resolve-ts.ts --test test/*.test.ts",
     "types": "wrangler types --strict-vars=false --include-main-module=false",
     "typecheck": "wrangler types --strict-vars=false --include-main-module=false --check && tsc --noEmit",
     "ai:harness": "node scripts/ai-harness.mjs",

@@ -1,5 +1,7 @@
 // Image upload, optimization, and storage service using R2 + Cloudflare Images binding
 
+import { imageDimensions, type ImageDimensions } from './image-dimensions';
+
 const ALLOWED_TYPES: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -12,15 +14,27 @@ const ALLOWED_TYPES: Record<string, string> = {
 
 const RASTER_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 
+/**
+ * Types accepted by `POST /api/images`. Narrower than the admin uploader: API
+ * images are entry screenshots, so vector and icon formats are left out.
+ */
+export const API_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
+
 const MAX_SIZES: Record<string, number> = {
   content: 5 * 1024 * 1024,  // 5 MB
   logo: 2 * 1024 * 1024,     // 2 MB
   favicon: 1 * 1024 * 1024,  // 1 MB
 };
 
+/** Upper bound for content (changelog) images, shared by admin and API uploads. */
+export const CONTENT_IMAGE_MAX_BYTES = MAX_SIZES.content;
+
 export interface UploadResult {
   key: string;
   url: string;
+  /** Pixel size of the stored image, when it could be read. */
+  width?: number;
+  height?: number;
 }
 
 export interface UploadError {
@@ -82,6 +96,22 @@ function arrayBufferToStream(buffer: ArrayBuffer): ReadableStream<Uint8Array> {
   });
 }
 
+/** R2 custom metadata carrying the stored image's pixel size. */
+function dimensionMetadata(body: ArrayBuffer): Record<string, string> | undefined {
+  const dims = imageDimensions(new Uint8Array(body));
+  return dims ? { width: String(dims.width), height: String(dims.height) } : undefined;
+}
+
+/** Read the pixel size stored by optimizeAndStore, if any. */
+function dimensionsFromMetadata(meta: Record<string, string> | undefined): ImageDimensions | null {
+  const width = Number(meta?.width);
+  const height = Number(meta?.height);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
 async function optimizeAndStore(
   images: ImagesBinding,
   bucket: R2Bucket,
@@ -89,7 +119,9 @@ async function optimizeAndStore(
   contentType: string,
   key: string,
   maxWidth: number = 1920,
-): Promise<void> {
+): Promise<ImageDimensions | null> {
+  let body = buffer;
+  let storedType = contentType;
   if (RASTER_TYPES.has(contentType)) {
     try {
       const stream = arrayBufferToStream(buffer);
@@ -97,22 +129,20 @@ async function optimizeAndStore(
         .input(stream)
         .transform({ width: maxWidth, fit: 'scale-down' })
         .output({ format: 'image/webp' });
-      const response = result.response();
-      const optimized = await response.arrayBuffer();
-      await bucket.put(key, optimized, {
-        httpMetadata: { contentType: 'image/webp' },
-      });
+      body = await result.response().arrayBuffer();
+      storedType = 'image/webp';
     } catch {
       // Cloudflare Images binding unavailable (e.g. local dev) — store unoptimized
-      await bucket.put(key, buffer, {
-        httpMetadata: { contentType },
-      });
     }
-  } else {
-    await bucket.put(key, buffer, {
-      httpMetadata: { contentType },
-    });
   }
+  // The size is read from what is actually stored (after any downscale), so
+  // it matches the bytes the image route serves.
+  const customMetadata = dimensionMetadata(body);
+  await bucket.put(key, body, {
+    httpMetadata: { contentType: storedType },
+    customMetadata,
+  });
+  return dimensionsFromMetadata(customMetadata);
 }
 
 export async function uploadContentImage(
@@ -126,14 +156,38 @@ export async function uploadContentImage(
   const buffer = await file.arrayBuffer();
   const key = await generateContentKey(buffer, file.type);
 
-  // Check if this exact image already exists (deduplication)
+  // Content keys are derived from the SHA-256 of the uploaded bytes, so the
+  // same bytes always land on the same key — and the same URL.
   const existing = await bucket.head(key);
   if (existing) {
-    return { key, url: `/images/${key}` };
+    const dims = dimensionsFromMetadata(existing.customMetadata);
+    return { key, url: `/images/${key}`, ...(dims ?? {}) };
   }
 
-  await optimizeAndStore(images, bucket, buffer, file.type, key);
-  return { key, url: `/images/${key}` };
+  const dims = await optimizeAndStore(images, bucket, buffer, file.type, key);
+  return { key, url: `/images/${key}`, ...(dims ?? {}) };
+}
+
+/**
+ * Content images are content-addressed (`<16 hex>.<ext>`); brand images start
+ * with `_` and are mutable. Only the former can be attached to entries.
+ */
+export function isContentImageKey(key: string): boolean {
+  return /^[0-9a-f]{16}\.[a-z]{2,4}$/.test(key);
+}
+
+/**
+ * Whether a stored image exists, and its pixel size when recorded. Images
+ * stored before sizes were recorded report null dimensions.
+ */
+export async function getImageInfo(
+  bucket: R2Bucket,
+  key: string,
+): Promise<{ width: number | null; height: number | null } | null> {
+  const object = await bucket.head(key);
+  if (!object) return null;
+  const dims = dimensionsFromMetadata(object.customMetadata);
+  return { width: dims?.width ?? null, height: dims?.height ?? null };
 }
 
 export async function uploadBrandImage(

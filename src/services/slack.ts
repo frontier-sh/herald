@@ -13,6 +13,7 @@ import {
   isValidSlackWebhookUrl,
   buildEntryMessage,
   buildReleaseMessage,
+  slackImageFor,
   type SlackBranding,
   type SlackMessage,
 } from './slack-format';
@@ -51,6 +52,21 @@ export async function sendSlackMessage(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Request failed' };
   }
+}
+
+/**
+ * Send `withImage`, and if Slack refuses it (an image it can't fetch fails the
+ * whole message), send `withoutImage` instead so the notification still lands.
+ */
+async function sendPreferringImage(
+  webhookUrl: string,
+  withImage: SlackMessage,
+  withoutImage: SlackMessage | null,
+): Promise<{ ok: boolean; error?: string }> {
+  const first = await sendSlackMessage(webhookUrl, withImage);
+  if (first.ok || !withoutImage) return first;
+  console.error(`Slack refused the message with an image (${first.error}); retrying without it`);
+  return sendSlackMessage(webhookUrl, withoutImage);
 }
 
 // ─── App resolution ─────────────────────────────────────
@@ -120,10 +136,17 @@ export async function resolveBranding(
     : null;
   const app = await getApp(env.DB, appId);
   const changelogUrl = baseUrl ? `${baseUrl}${app ? appBasePath(app) : ''}` : null;
+  let siteOrigin: string | null = null;
+  try {
+    siteOrigin = baseUrl ? new URL(baseUrl).origin : null;
+  } catch {
+    siteOrigin = null;
+  }
   return {
     projectName,
     faviconUrl,
     changelogUrl,
+    siteOrigin,
   };
 }
 
@@ -141,7 +164,12 @@ export async function notifyEntryPublished(env: Bindings, entryId: number): Prom
     const entry = await getEntry(env.DB, appId, entryId);
     if (!entry) return;
     const branding = await resolveBranding(env, appId);
-    const result = await sendSlackMessage(webhook, buildEntryMessage(entry, branding));
+    const image = slackImageFor(entry.media, branding.siteOrigin, entry.title);
+    const result = await sendPreferringImage(
+      webhook,
+      buildEntryMessage(entry, branding, image),
+      image ? buildEntryMessage(entry, branding) : null,
+    );
     if (!result.ok) {
       console.error(`Slack notify (entry ${entryId}) failed: ${result.error}`);
     }
@@ -163,9 +191,16 @@ export async function notifyReleasePublished(env: Bindings, releaseId: number): 
     const release = await getRelease(env.DB, appId, releaseId);
     if (!release) return;
     const branding = await resolveBranding(env, appId);
-    const result = await sendSlackMessage(
+    const entries = release.entries ?? [];
+    // The release message shows the first image of its first entry that has one.
+    const withMedia = entries.find((e) => e.media?.length);
+    const image = withMedia
+      ? slackImageFor(withMedia.media, branding.siteOrigin, withMedia.title)
+      : null;
+    const result = await sendPreferringImage(
       webhook,
-      buildReleaseMessage(release.version, release.entries ?? [], branding),
+      buildReleaseMessage(release.version, entries, branding, image),
+      image ? buildReleaseMessage(release.version, entries, branding) : null,
     );
     if (!result.ok) {
       console.error(`Slack notify (release ${releaseId}) failed: ${result.error}`);

@@ -1,4 +1,4 @@
-import type { Entry, EntryWithSection } from '../db/schema';
+import type { Entry, EntryMedia, EntryWithSection } from '../db/schema';
 
 // Pure, dependency-light helpers for building Slack messages and validating
 // webhook URLs. Kept free of runtime imports (types only) so it's unit-testable
@@ -19,6 +19,49 @@ export interface SlackBranding {
   faviconUrl: string | null;
   /** Public changelog URL for the "View changelog" button, or null to omit it. */
   changelogUrl: string | null;
+  /**
+   * Public site origin, used to make entry images absolute. Null (or absent)
+   * when no public base URL is known, in which case images are left out.
+   */
+  siteOrigin?: string | null;
+}
+
+/** An image to show in a message, already absolute and Slack-readable. */
+export interface SlackImage {
+  url: string;
+  alt: string;
+  caption: string | null;
+}
+
+/**
+ * The first image of `media` as something Slack can fetch: absolute, and as a
+ * PNG when stored as WebP (Slack's image block takes PNG, JPEG and GIF; the
+ * image route converts on `?format=png`). Null when there's no image or no
+ * public origin to build the URL on.
+ */
+export function slackImageFor(
+  media: EntryMedia[] | undefined,
+  siteOrigin: string | null | undefined,
+  fallbackAlt: string,
+): SlackImage | null {
+  const first = media?.[0];
+  if (!first || !siteOrigin) return null;
+  let url = first.url.startsWith('/') ? `${siteOrigin.replace(/\/+$/, '')}${first.url}` : first.url;
+  if (/\.webp$/i.test(url)) url += '?format=png';
+  return { url, alt: first.alt || fallbackAlt, caption: first.caption };
+}
+
+/** Block Kit `image` block. alt_text is required and capped at 2000 chars. */
+function imageBlock(image: SlackImage): Record<string, unknown> {
+  const block: Record<string, unknown> = {
+    type: 'image',
+    image_url: image.url,
+    alt_text: image.alt.slice(0, 2000),
+  };
+  if (image.caption) {
+    block.title = { type: 'plain_text', text: image.caption.slice(0, 2000), emoji: true };
+  }
+  return block;
 }
 
 /** Minimal Block Kit message shape we send. */
@@ -91,6 +134,7 @@ function viewButton(changelogUrl: string | null): Record<string, unknown> | null
 export function buildEntryMessage(
   entry: Pick<Entry, 'title' | 'content' | 'category'>,
   branding: SlackBranding,
+  image: SlackImage | null = null,
 ): SlackMessage {
   const categoryLabel = CATEGORY_LABELS[entry.category] ?? entry.category;
   const excerpt = plainExcerpt(entry.content ?? '');
@@ -102,6 +146,7 @@ export function buildEntryMessage(
 
   const sectionText = excerpt ? `*${categoryLabel}*\n${excerpt}` : `*${categoryLabel}*`;
   blocks.push({ type: 'section', text: { type: 'mrkdwn', text: sectionText } });
+  if (image) blocks.push(imageBlock(image));
 
   const button = viewButton(branding.changelogUrl);
   if (button) blocks.push(button);
@@ -116,6 +161,7 @@ export function buildReleaseMessage(
   version: string,
   entries: Pick<EntryWithSection, 'title' | 'category'>[],
   branding: SlackBranding,
+  image: SlackImage | null = null,
 ): SlackMessage {
   const blocks: unknown[] = [
     brandingContext(branding),
@@ -133,6 +179,7 @@ export function buildReleaseMessage(
     }
     blocks.push({ type: 'section', text: { type: 'mrkdwn', text: lines.join('\n') } });
   }
+  if (image) blocks.push(imageBlock(image));
 
   const button = viewButton(branding.changelogUrl);
   if (button) blocks.push(button);

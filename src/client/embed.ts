@@ -153,6 +153,17 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
     '  color: var(--herald-text-muted);',
     '}',
     '.herald-entry-content p { margin: 0 0 0.4rem; }',
+    '.herald-media { display: grid; gap: 0.5rem; margin-top: 0.5rem; }',
+    '.herald-media-many { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }',
+    '.herald-media figure { margin: 0; min-width: 0; }',
+    '.herald-media img {',
+    '  display: block; width: 100%; height: auto;',
+    '  border: 1px solid var(--herald-border); border-radius: 6px;',
+    '}',
+    '.herald-media-many img { aspect-ratio: 16 / 10; object-fit: cover; object-position: top; }',
+    '.herald-media figcaption {',
+    '  margin-top: 0.25rem; font-size: 0.8rem; color: var(--herald-text-muted);',
+    '}',
     '.herald-standalone-title {',
     '  font-size: 1.1rem;',
     '  font-weight: 700;',
@@ -237,6 +248,28 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
     return el.innerHTML;
   }
 
+  // esc() leaves quotes alone, which attribute values need escaped too.
+  function escAttr(s: string): string {
+    return esc(s).replace(/"/g, '&quot;');
+  }
+
+  // ─── Attached images (embed.json `media`) ───
+
+  function renderMedia(media: any[]): string {
+    if (!media || !media.length) return '';
+    var html = '<div class="herald-media' + (media.length > 1 ? ' herald-media-many' : '') + '">';
+    for (var i = 0; i < media.length; i++) {
+      var m = media[i];
+      // Herald always sends absolute http(s) URLs; anything else is dropped.
+      if (!m || typeof m.url !== 'string' || !/^https?:\/\//.test(m.url)) continue;
+      var size = m.width && m.height ? ' width="' + Number(m.width) + '" height="' + Number(m.height) + '"' : '';
+      html += '<figure><img src="' + escAttr(m.url) + '" alt="' + escAttr(m.alt || '') + '"' + size + ' loading="lazy" decoding="async">';
+      if (m.caption) html += '<figcaption>' + esc(m.caption) + '</figcaption>';
+      html += '</figure>';
+    }
+    return html + '</div>';
+  }
+
   // ─── Simple markdown-ish rendering (bold, inline code, links, paragraphs) ───
 
   function renderContent(md: string): string {
@@ -295,6 +328,7 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
       if (entries[i].content) {
         html += '<div class="herald-entry-content">' + renderContent(entries[i].content) + '</div>';
       }
+      html += renderMedia(entries[i].media);
       html += '</li>';
     }
     html += '</ul></div>';

@@ -65,6 +65,7 @@ import { resolveThemeId } from '../services/themes';
 import { DISABLE_THINKING } from '../services/changelog-format';
 import { purgePublicCache, purgeImageCache, purgeReleasePages } from '../services/cache';
 import { uploadContentImage, uploadBrandImage, deleteImage } from '../services/images';
+import { mediaFromAdminForm, recordAppImage, setEntryMedia } from '../services/media';
 import { listSections, getOrCreateSection } from '../services/sections';
 import { zonedDatetimeLocalToUTC, normalizeTimezone } from '../services/datetime';
 import {
@@ -751,6 +752,12 @@ admin.get('/entries/:id', async (c) => {
 
 // ─── Update Entry ────────────────────────────────────────
 
+/** A form field that may repeat, as a list of strings (files are ignored). */
+function formList(value: unknown): string[] {
+  const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return values.filter((v): v is string => typeof v === 'string');
+}
+
 admin.post('/entries/:id', async (c) => {
   const app = c.get('currentApp');
   const id = parseInt(c.req.param('id'), 10);
@@ -759,7 +766,8 @@ admin.post('/entries/:id', async (c) => {
     return c.redirect('/admin/entries');
   }
 
-  const body = await c.req.parseBody();
+  // `all` keeps the repeated media_* fields as arrays (one per image row).
+  const body = await c.req.parseBody({ all: true });
   const title = body['title'] as string;
   const content = (body['content'] as string) || (body['content_raw'] as string) || '';
   const sectionName = ((body['section_name'] as string) || '').trim();
@@ -811,6 +819,18 @@ admin.post('/entries/:id', async (c) => {
     if (!entry) {
       setFlash(c, 'error', 'Entry not found.');
       return c.redirect('/admin/entries');
+    }
+
+    // Removed or reordered images. Only present when the form rendered the
+    // image list, so other posts to this route leave media alone.
+    if (body['media_present'] !== undefined) {
+      const media = mediaFromAdminForm(
+        before?.media ?? [],
+        formList(body['media_url']),
+        formList(body['media_alt']),
+        formList(body['media_caption']),
+      );
+      await setEntryMedia(c.env.DB, id, media);
     }
 
     // If publish was requested and it was a draft, set published_at too
@@ -1455,9 +1475,9 @@ admin.get('/customise', async (c) => {
     updated_at: new Date().toISOString(),
     publish_notify_pending: 0,
     entries: [
-      { id: 1, app_id: app.id, title: 'Dark mode support', content: 'Added full dark mode with system preference detection.', category: 'added' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null , publish_on_ai_complete: 0 },
-      { id: 2, app_id: app.id, title: 'Login page not loading on mobile devices', content: 'Resolved an issue where the login form failed to render on iOS Safari.', category: 'fixed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null , publish_on_ai_complete: 0 },
-      { id: 3, app_id: app.id, title: 'Updated dashboard layout for better navigation', content: 'Reorganised the sidebar and top nav for improved discoverability.', category: 'changed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null , publish_on_ai_complete: 0 },
+      { id: 1, app_id: app.id, title: 'Dark mode support', content: 'Added full dark mode with system preference detection.', category: 'added' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },
+      { id: 2, app_id: app.id, title: 'Login page not loading on mobile devices', content: 'Resolved an issue where the login form failed to render on iOS Safari.', category: 'fixed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },
+      { id: 3, app_id: app.id, title: 'Updated dashboard layout for better navigation', content: 'Reorganised the sidebar and top nav for improved discoverability.', category: 'changed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },
     ],
   }];
   const exampleStandalone = hasContent ? standaloneEntries : [];
@@ -1898,6 +1918,10 @@ admin.post('/images/upload', async (c) => {
     if ('error' in result) {
       return c.json({ error: result.error }, 400);
     }
+
+    // Recorded against the current app, so its entries can also attach the
+    // image as media through the API.
+    await recordAppImage(c.env.DB, c.get('currentApp').id, result.key);
 
     return c.json({ url: result.url });
   } catch (err) {

@@ -175,6 +175,62 @@ will use it to de-duplicate against the **Generate from commits** flow, so a
 commit already sent via the API isn't offered for import again. Both
 `/api/entries` and `/api/webhook` accept it.
 
+#### Entry images (`media`)
+
+An entry can carry up to 6 images, shown in order under its text on the
+changelog and release pages, and included in `/embed.json`, the RSS feed and
+the Slack notification (first image). Images are stored apart from `content`, so
+the AI rewrite never touches them. Upload each image first (see
+[Images](#images)), then attach the returned URLs:
+
+```bash
+curl -X POST https://herald.example.com/api/entries \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Preview your dev server inside a task",
+    "content": "Start a dev server and it shows up in the Preview tab.",
+    "media": [
+      { "url": "https://herald.example.com/images/19bdeb7b30648718.webp", "alt": "The Preview tab", "caption": "Next to the chat." }
+    ]
+  }'
+```
+
+- Each item needs `url` and `alt` (use `""` for a decorative image); `caption` is optional.
+- `url` must be an image this Herald serves, uploaded by the same app through
+  `POST /api/images` (or the admin editor). Any other URL is rejected with `400`
+  and nothing is written.
+- `PUT /api/entries/:id` with `media` replaces the whole list (`[]` clears it);
+  leave the field out to keep the list as it is.
+- `POST /api/webhook` accepts `media` on each entry. One bad URL rejects the
+  whole batch.
+- Entries returned by the API, `GET /api/releases/:id` included, carry
+  `media: [{ url, alt, caption, width, height }]` with absolute URLs.
+  `width`/`height` are `null` when unknown.
+
+### Images
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/api/images` | Upload an image to attach to entries as `media` |
+
+Send the raw bytes with `Content-Type: image/png`, `image/jpeg` or `image/webp`,
+or a `multipart/form-data` body with a `file` field. The limit is 5 MB, the same
+as admin uploads. Herald optimises the image and returns a public URL (no auth
+needed to load it) with its size when known:
+
+```bash
+curl -X POST https://herald.example.com/api/images \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: image/png" \
+  --data-binary @screenshot.png
+# {"url":"https://herald.example.com/images/19bdeb7b30648718.webp","width":1280,"height":800}
+```
+
+Images are keyed by the SHA-256 of their bytes, so uploading the same file again
+returns the same URL. Errors: `401` without a valid key, `415` for other types,
+`413` over the limit, `400` when the bytes aren't the declared type.
+
 ### Sections
 
 | Method | Endpoint | Description |
@@ -333,6 +389,9 @@ herald/
     routes/         # Hono route handlers (auth, api, admin, public)
     services/       # Data access layer (entries, releases, settings, api-keys, github)
     index.ts        # App entry point
+  test/             # node --test suites; test/support/ runs the API router
+                    # and queue handler against an in-memory SQLite D1 with
+                    # every migration applied
   wrangler.jsonc    # Cloudflare Workers config
 ```
 

@@ -16,6 +16,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initFormSync();
   initReleaseFormSync();
   initEntrySortControls();
+  initMediaEditor();
   initCategoryFilters();
   initCopyButtons();
   initToggleSwitches();
@@ -74,13 +75,13 @@ function initLocalDates(): void {
 /**
  * Click-to-zoom lightbox for images embedded in changelog content.
  *
- * Only runs on pages that render markdown content (`.prose` blocks) — i.e. the
- * public changelog and release-detail pages — and is a no-op elsewhere (admin,
- * editor). The enlarged view reuses the same image source: content images are
+ * Covers images in markdown content (`.prose`) and attached entry media
+ * (`.entry-media`), so it only runs on the public changelog and release-detail
+ * pages and is a no-op elsewhere (admin, editor). The enlarged view reuses the same image source: content images are
  * already optimised to <=1920px, so no separate full-res asset is needed.
  */
 function initImageLightbox(): void {
-  const imgs = document.querySelectorAll<HTMLImageElement>('.prose img');
+  const imgs = document.querySelectorAll<HTMLImageElement>('.prose img, .entry-media img');
   if (imgs.length === 0) return;
 
   let overlay: HTMLDivElement | null = null;
@@ -348,6 +349,48 @@ function initEntrySortControls(): void {
 
     // Update button disabled states
     updateSortButtons(sortList);
+  });
+}
+
+/**
+ * Entry form image list: move images up/down or remove them. Rows carry their
+ * own media_* fields, so the submitted order is simply the DOM order.
+ */
+function initMediaEditor(): void {
+  const list = document.getElementById('media-editor');
+  if (!list) return;
+  const empty = document.getElementById('media-editor-empty');
+
+  const refresh = (): void => {
+    const items = list.querySelectorAll<HTMLElement>('.media-editor-item');
+    items.forEach((item, index) => {
+      const up = item.querySelector<HTMLButtonElement>('.media-editor-up');
+      const down = item.querySelector<HTMLButtonElement>('.media-editor-down');
+      if (up) up.disabled = index === 0;
+      if (down) down.disabled = index === items.length - 1;
+    });
+    list.hidden = items.length === 0;
+    if (empty) empty.hidden = items.length > 0;
+  };
+
+  list.addEventListener('click', (e) => {
+    const button = (e.target as HTMLElement).closest('button');
+    const item = button?.closest<HTMLElement>('.media-editor-item');
+    if (!button || !item) return;
+
+    if (button.classList.contains('media-editor-remove')) {
+      // Keep focus in the list for keyboard users: next row, else previous.
+      const neighbour = (item.nextElementSibling ?? item.previousElementSibling) as HTMLElement | null;
+      item.remove();
+      neighbour?.querySelector<HTMLButtonElement>('.media-editor-remove')?.focus();
+    } else if (button.classList.contains('media-editor-up') && item.previousElementSibling) {
+      list.insertBefore(item, item.previousElementSibling);
+      button.focus();
+    } else if (button.classList.contains('media-editor-down') && item.nextElementSibling) {
+      list.insertBefore(item.nextElementSibling, item);
+      button.focus();
+    }
+    refresh();
   });
 }
 

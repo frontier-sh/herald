@@ -1,4 +1,8 @@
 import type { Entry, EntryWithSection, Category, EntryStatus } from '../db/schema';
+import { attachMedia } from './media';
+
+/** A row from the entries⋈sections queries, before media is attached. */
+type EntryRow = Omit<EntryWithSection, 'media'>;
 
 /**
  * Map a (possibly conventional-commit) message title to a changelog category.
@@ -105,8 +109,8 @@ export async function listEntries(
   sql += ' WHERE ' + conditions.join(' AND ');
   sql += ' ORDER BY e.created_at DESC';
 
-  const result = await db.prepare(sql).bind(...params).all<EntryWithSection>();
-  return result.results;
+  const result = await db.prepare(sql).bind(...params).all<EntryRow>();
+  return attachMedia(db, result.results);
 }
 
 /** Scoped by app: an id from another app resolves to null, never a foreign row. */
@@ -118,8 +122,10 @@ export async function getEntry(
   const result = await db
     .prepare('SELECT e.*, s.name AS section_name FROM entries e LEFT JOIN sections s ON e.section_id = s.id AND s.app_id = e.app_id WHERE e.id = ? AND e.app_id = ?')
     .bind(id, appId)
-    .first<EntryWithSection>();
-  return result ?? null;
+    .first<EntryRow>();
+  if (!result) return null;
+  const [entry] = await attachMedia(db, [result]);
+  return entry;
 }
 
 export async function createEntry(
@@ -158,7 +164,7 @@ export async function createEntry(
   if (result?.section_id) {
     return (await getEntry(db, appId, result.id))!;
   }
-  return { ...result!, section_name: null };
+  return { ...result!, section_name: null, media: [] };
 }
 
 export async function updateEntry(
@@ -263,6 +269,6 @@ export async function getDraftEntries(
       "SELECT e.*, s.name AS section_name FROM entries e LEFT JOIN sections s ON e.section_id = s.id AND s.app_id = e.app_id WHERE e.app_id = ? AND e.status = 'draft' ORDER BY e.created_at DESC",
     )
     .bind(appId)
-    .all<EntryWithSection>();
-  return result.results;
+    .all<EntryRow>();
+  return attachMedia(db, result.results);
 }

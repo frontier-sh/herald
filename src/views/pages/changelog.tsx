@@ -1,5 +1,5 @@
 import type { FC } from 'hono/jsx';
-import type { Release, EntryWithSection, Category } from '../../db/schema';
+import type { Release, EntryWithSection, EntryMedia, Category } from '../../db/schema';
 import { CATEGORIES } from '../../db/schema';
 import { marked } from 'marked';
 import {
@@ -118,6 +118,34 @@ export function renderMarkdown(md: string): string {
   return marked.parse(md, { async: false }) as string;
 }
 
+/**
+ * An entry's attached images, under its text. One image runs full width;
+ * several form a small grid of uniform thumbnails (click to zoom — see
+ * initImageLightbox). width/height are set when known so nothing jumps as the
+ * lazy-loaded images arrive.
+ */
+export const EntryMediaView: FC<{ media?: EntryMedia[] }> = ({ media }) => {
+  if (!media || media.length === 0) return null;
+  const layout = media.length === 1 ? 'entry-media--single' : 'entry-media--gallery';
+  return (
+    <div class={`entry-media ${layout}`} data-count={String(media.length)}>
+      {media.map((m) => (
+        <figure class="entry-media-item">
+          <img
+            src={m.url}
+            alt={m.alt}
+            loading="lazy"
+            decoding="async"
+            width={m.width ?? undefined}
+            height={m.height ?? undefined}
+          />
+          {m.caption && <figcaption>{m.caption}</figcaption>}
+        </figure>
+      ))}
+    </div>
+  );
+};
+
 function groupEntriesByCategory(entries: EntryWithSection[]): Record<string, EntryWithSection[]> {
   const grouped: Record<string, EntryWithSection[]> = {};
   for (const entry of entries) {
@@ -181,6 +209,7 @@ const CategoryGroupEntries: FC<{ entries: EntryWithSection[]; category: Category
             {contentHtml && (
               <div class="prose entry-group-item-content" dangerouslySetInnerHTML={{ __html: contentHtml }} />
             )}
+            <EntryMediaView media={entry.media} />
           </li>
         );
       })}
@@ -226,6 +255,7 @@ export const EntriesBySectionView: FC<{ entries: EntryWithSection[] }> = ({ entr
                   {contentHtml && (
                     <div class="prose entry-section-item-content" dangerouslySetInnerHTML={{ __html: contentHtml }} />
                   )}
+                  <EntryMediaView media={entry.media} />
                 </li>
               );
             })}
