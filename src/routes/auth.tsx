@@ -12,8 +12,15 @@ import {
 import {
   getAppConfig,
   setAllowedRepo,
+  setInstallationId,
   listInstallationRepositoriesForUser,
+  listUserInstallations,
 } from '../services/github-app';
+import {
+  PENDING_INSTALLATION_COOKIE,
+  parseInstallationId,
+  resolveInstallation,
+} from '../services/installation';
 import { SetupChooseRepo } from '../views/pages/setup-wizard';
 
 const auth = new Hono<{ Bindings: Bindings }>();
@@ -103,15 +110,34 @@ auth.get('/github/callback', async (c) => {
     return c.redirect('/admin/login?error=oauth_failed');
   }
 
-  // The user token only lists repos in the intersection of the installation
-  // and the user's own access, so membership here proves both.
-  const repos = await listInstallationRepositoriesForUser(
-    accessToken,
-    cfg.installation_id,
+  // The user token only lists this App's installations and repos within the
+  // user's own access, so finding the allowed repo through an installation
+  // proves both the user's access and that the installation is genuine. This
+  // also picks up a reinstalled App, whose ID differs from the stored one.
+  const pending = parseInstallationId(getCookie(c, PENDING_INSTALLATION_COOKIE));
+  deleteCookie(c, PENDING_INSTALLATION_COOKIE, { path: '/auth' });
+  const resolved = await resolveInstallation(
+    {
+      pending,
+      stored: cfg.installation_id,
+      allowedRepo: cfg.allowed_repo,
+    },
+    {
+      listRepos: (id) => listInstallationRepositoriesForUser(accessToken, id),
+      listInstallations: () => listUserInstallations(accessToken),
+    },
   );
-  if (!repos || repos.length === 0) {
-    return c.redirect('/admin/login?error=no_access');
+  if (!resolved) {
+    return c.redirect(
+      cfg.allowed_repo
+        ? `/admin/login?error=no_access&repo=${encodeURIComponent(cfg.allowed_repo)}`
+        : '/admin/login?error=no_access',
+    );
   }
+  if (resolved.installationId !== cfg.installation_id) {
+    await setInstallationId(c.env.DB, resolved.installationId);
+  }
+  const repos = resolved.repos;
 
   // First login: no gating repo chosen yet. Auto-select when unambiguous,
   // otherwise let the user pick from the installation's repos.
@@ -135,14 +161,8 @@ auth.get('/github/callback', async (c) => {
     );
   }
 
-  const target = cfg.allowed_repo.toLowerCase();
-  const hasAccess = repos.some((r) => r.full_name.toLowerCase() === target);
-  if (!hasAccess) {
-    return c.redirect(
-      `/admin/login?error=no_access&repo=${encodeURIComponent(cfg.allowed_repo)}`,
-    );
-  }
-
+  // resolveInstallation only returns an installation that reaches the
+  // allowed repo, so the user has access.
   return startSession(c, cfg.session_secret, user.login);
 });
 
