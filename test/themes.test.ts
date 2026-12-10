@@ -30,6 +30,7 @@ test('unknown, empty or missing theme ids fall back to the default', () => {
 
 test('only themes that need extra fonts load them', () => {
   assert.match(themeFontsHref('gazette') ?? '', /^https:\/\/fonts\.googleapis\.com\//);
+  assert.match(themeFontsHref('midnight') ?? '', /family=Inter/);
   assert.equal(themeFontsHref('herald'), undefined);
   assert.equal(themeFontsHref('unknown'), undefined);
 });
