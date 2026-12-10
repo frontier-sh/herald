@@ -49,6 +49,12 @@ export const CHANGELOG_THEMES: readonly ChangelogTheme[] = [
     name: 'OpenCode',
     description: 'Dark monospace terminal style',
   },
+  {
+    id: 'midnight',
+    name: 'Midnight',
+    description: 'Quiet dark product changelog with a date column',
+    fontsHref: 'https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap',
+  },
 ] as const;
 
 export const DEFAULT_THEME_ID = 'herald';
