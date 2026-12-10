@@ -74,8 +74,24 @@ export interface Entry {
   publish_on_ai_complete: number;
 }
 
+/**
+ * An image attached to an entry (see migration 0013). Lives in `entry_media`,
+ * never in `content`, so AI rewrites and formatting leave it alone. `url` is
+ * site-relative (`/images/<key>`) as stored; responses that leave the Worker
+ * make it absolute.
+ */
+export interface EntryMedia {
+  url: string;
+  alt: string;
+  caption: string | null;
+  width: number | null;
+  height: number | null;
+}
+
 export interface EntryWithSection extends Entry {
   section_name: string | null;
+  /** Attached images in display order; empty when there are none. */
+  media: EntryMedia[];
 }
 
 export interface Release {

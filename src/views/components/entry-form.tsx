@@ -1,5 +1,5 @@
 import type { FC } from 'hono/jsx';
-import type { EntryWithSection, Section } from '../../db/schema';
+import type { EntryMedia, EntryWithSection, Section } from '../../db/schema';
 import { CATEGORIES } from '../../db/schema';
 import { effectiveEntryDate, toDatetimeLocalValue } from '../../services/datetime';
 
@@ -12,6 +12,89 @@ interface EntryFormProps {
   /** Configured default timezone; the date field is shown/edited in this zone. */
   timezone?: string;
 }
+
+/**
+ * The entry's attached images, in display order. Each row carries its URL,
+ * alt text and caption as parallel `media_*` fields; reordering and removing
+ * just move or drop rows (initMediaEditor in main.ts), and the server rebuilds
+ * the list from what's submitted. `media_present` tells it the list was part
+ * of the form, so removing every image clears the list rather than being
+ * mistaken for "unchanged". Images are attached through the API, so there is
+ * nothing to add here.
+ */
+const MediaEditor: FC<{ media: EntryMedia[] }> = ({ media }) => (
+  <div class="form-group">
+    <span class="form-label">Images</span>
+    <input type="hidden" name="media_present" value="1" />
+    <ul class="media-editor" id="media-editor" hidden={media.length === 0}>
+      {media.map((m, index) => (
+        <li class="media-editor-item">
+          <img
+            class="media-editor-thumb"
+            src={m.url}
+            alt=""
+            loading="lazy"
+            width={m.width ?? undefined}
+            height={m.height ?? undefined}
+          />
+          <div class="media-editor-fields">
+            <input type="hidden" name="media_url" value={m.url} />
+            <label class="media-editor-field">
+              <span class="media-editor-field-label">Alt text</span>
+              <input
+                type="text"
+                name="media_alt"
+                class="form-input"
+                placeholder="Describe the image"
+                value={m.alt}
+              />
+            </label>
+            <label class="media-editor-field">
+              <span class="media-editor-field-label">Caption</span>
+              <input
+                type="text"
+                name="media_caption"
+                class="form-input"
+                placeholder="Optional"
+                value={m.caption ?? ''}
+              />
+            </label>
+          </div>
+          <div class="media-editor-controls">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm media-editor-up"
+              aria-label="Move image up"
+              disabled={index === 0}
+            >
+              &#9650;
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm media-editor-down"
+              aria-label="Move image down"
+              disabled={index === media.length - 1}
+            >
+              &#9660;
+            </button>
+            <button type="button" class="btn btn-ghost-danger btn-sm media-editor-remove">
+              Remove
+            </button>
+          </div>
+        </li>
+      ))}
+    </ul>
+    <p class="form-hint" id="media-editor-empty" hidden={media.length > 0}>
+      No images attached. Images are added through the API (<code>media</code> on{' '}
+      <code>/api/entries</code>).
+    </p>
+    {media.length > 0 && (
+      <p class="form-hint">
+        Shown under the entry text on your changelog, in this order. Changes apply when you save.
+      </p>
+    )}
+  </div>
+);
 
 export const EntryForm: FC<EntryFormProps> = ({
   entry,
@@ -125,6 +208,8 @@ export const EntryForm: FC<EntryFormProps> = ({
         </textarea>
         <input type="hidden" id="content-hidden" name="content" value={entry?.content ?? ''} />
       </div>
+
+      {isEditing && <MediaEditor media={entry!.media ?? []} />}
 
       <div class="form-actions">
         <div class="form-actions-left">

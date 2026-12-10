@@ -1,6 +1,7 @@
-import type { Release, EntryWithSection } from '../db/schema';
+import type { Release, EntryWithSection, EntryMedia } from '../db/schema';
 import { marked } from 'marked';
 import { parseStoredDate, effectiveReleaseDate, effectiveEntryDate } from './datetime';
+import { absoluteMediaUrl } from './media';
 
 interface ReleaseWithEntries extends Release {
   entries: EntryWithSection[];
@@ -20,11 +21,45 @@ function renderMarkdown(md: string): string {
   return marked.parse(md, { async: false }) as string;
 }
 
+/**
+ * An entry's images as HTML for the item description: one <img> per image
+ * (absolute URL, so feed readers can fetch it) with its caption beneath.
+ */
+export function renderMediaHtml(media: EntryMedia[] | undefined, origin: string): string {
+  if (!media || media.length === 0) return '';
+  return media
+    .map((m) => {
+      const size = m.width && m.height ? ` width="${m.width}" height="${m.height}"` : '';
+      const img = `<img src="${escapeXml(absoluteMediaUrl(m.url, origin))}" alt="${escapeXml(m.alt)}"${size}>`;
+      const caption = m.caption ? `<figcaption>${escapeXml(m.caption)}</figcaption>` : '';
+      return `<figure>${img}${caption}</figure>`;
+    })
+    .join('');
+}
+
+/** Body of one entry inside a feed item: its rendered content, then its images. */
+function entryBodyHtml(entry: EntryWithSection, origin: string): string {
+  return (entry.content ? renderMarkdown(entry.content) : '') + renderMediaHtml(entry.media, origin);
+}
+
+/** Origin of the feed's site; images are served from its root. */
+function siteOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
 function formatRssDate(dateStr: string): string {
   return parseStoredDate(dateStr).toUTCString();
 }
 
-function buildReleaseDescription(release: ReleaseWithEntries, grouping: 'category' | 'section'): string {
+function buildReleaseDescription(
+  release: ReleaseWithEntries,
+  grouping: 'category' | 'section',
+  origin: string,
+): string {
   let html = '';
 
   if (release.summary) {
@@ -45,9 +80,7 @@ function buildReleaseDescription(release: ReleaseWithEntries, grouping: 'categor
         html += `<h3>${escapeXml(sectionName || 'Other')}</h3><ul>`;
         for (const entry of entries) {
           html += `<li><strong>${escapeXml(entry.title)}</strong>`;
-          if (entry.content) {
-            html += renderMarkdown(entry.content);
-          }
+          html += entryBodyHtml(entry, origin);
           html += '</li>';
         }
         html += '</ul>';
@@ -66,9 +99,7 @@ function buildReleaseDescription(release: ReleaseWithEntries, grouping: 'categor
         html += `<h3>${category.charAt(0).toUpperCase() + category.slice(1)}</h3><ul>`;
         for (const entry of entries) {
           html += `<li><strong>${escapeXml(entry.title)}</strong>`;
-          if (entry.content) {
-            html += renderMarkdown(entry.content);
-          }
+          html += entryBodyHtml(entry, origin);
           html += '</li>';
         }
         html += '</ul>';
@@ -89,6 +120,7 @@ export function generateRSS(
   const channelDescription = escapeXml(settings.description || 'Latest updates and changes');
   const channelLink = escapeXml(settings.url || '');
   const buildDate = formatRssDate(new Date().toISOString());
+  const origin = siteOrigin(settings.url);
 
   let items = '';
 
@@ -99,7 +131,7 @@ export function generateRSS(
         ? `${release.version} - ${release.title}`
         : release.version,
     );
-    const description = buildReleaseDescription(release, entryGrouping);
+    const description = buildReleaseDescription(release, entryGrouping, origin);
     const pubDate = formatRssDate(effectiveReleaseDate(release));
     const link = `${channelLink}/releases/${encodeURIComponent(release.version)}`;
 
@@ -117,7 +149,7 @@ export function generateRSS(
   // Add standalone entry items
   for (const entry of standaloneEntries) {
     const title = escapeXml(entry.title);
-    const contentHtml = entry.content ? renderMarkdown(entry.content) : '';
+    const contentHtml = entryBodyHtml(entry, origin);
     const pubDate = formatRssDate(effectiveEntryDate(entry));
     const guid = `${channelLink}/entries/${entry.id}`;
 

@@ -218,10 +218,16 @@ export async function deleteApp(db: D1Database, id: number): Promise<boolean> {
       .prepare('DELETE FROM release_entries WHERE entry_id IN (SELECT id FROM entries WHERE app_id = ?)')
       .bind(id),
     db.prepare('DELETE FROM releases WHERE app_id = ?').bind(id),
+    db
+      .prepare('DELETE FROM entry_media WHERE entry_id IN (SELECT id FROM entries WHERE app_id = ?)')
+      .bind(id),
     db.prepare('DELETE FROM entries WHERE app_id = ?').bind(id),
     db.prepare('DELETE FROM sections WHERE app_id = ?').bind(id),
     db.prepare('DELETE FROM app_settings WHERE app_id = ?').bind(id),
     db.prepare('DELETE FROM api_keys WHERE app_id = ?').bind(id),
+    // Ownership rows only; the image bytes stay in the shared bucket, since
+    // content images are deduplicated across apps.
+    db.prepare('DELETE FROM app_images WHERE app_id = ?').bind(id),
     db.prepare('DELETE FROM apps WHERE id = ?').bind(id),
   ];
 

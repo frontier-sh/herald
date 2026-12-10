@@ -1,4 +1,5 @@
 import type { Release, ReleaseStatus, EntryWithSection } from '../db/schema';
+import { attachMedia } from './media';
 
 export interface ListReleasesFilters {
   status?: ReleaseStatus;
@@ -145,9 +146,9 @@ export async function getRelease(
        ORDER BY re.sort_order ASC`,
     )
     .bind(id, appId)
-    .all<EntryWithSection>();
+    .all<Omit<EntryWithSection, 'media'>>();
 
-  return { ...release, entries: entries.results };
+  return { ...release, entries: await attachMedia(db, entries.results) };
 }
 
 export async function createRelease(
