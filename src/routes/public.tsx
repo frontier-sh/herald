@@ -1,9 +1,7 @@
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import type { Bindings } from '../bindings';
-import { getRelease, getReleaseByVersion } from '../services/releases';
-import { getAllAppSettings } from '../services/settings';
-import { fetchChangelogData } from '../services/changelog-data';
+import { fetchChangelogData, fetchReleasePageData } from '../services/changelog-data';
 import { buildEmbedJson } from '../services/embed-json';
 import { appBasePath } from '../services/apps';
 import { resolveAppFromSlugSegment } from '../services/app-resolver';
@@ -12,7 +10,7 @@ import {
   getCachedResponse,
   getCachedPage,
   cacheResponse,
-  PUBLIC_PAGE_CACHE_CONTROL,
+  pageCacheControl,
 } from '../services/cache';
 import type { App } from '../db/schema';
 
@@ -131,7 +129,7 @@ pub.get('/embed.js', (c) => {
 // ─── Public Changelog Page ──────────────────────────────
 
 const changelogPage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw);
+  const cached = await getCachedPage(c.req.raw, c.env);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -168,7 +166,7 @@ const changelogPage: PublicHandler = async (c) => {
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
+  response.headers.set('Cache-Control', pageCacheControl(c.env));
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -177,7 +175,7 @@ const changelogPage: PublicHandler = async (c) => {
 // ─── Public Release Permalink ──────────────────────────
 
 const releasePage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw);
+  const cached = await getCachedPage(c.req.raw, c.env);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -192,15 +190,11 @@ const releasePage: PublicHandler = async (c) => {
     return c.notFound();
   }
 
-  const release = await getReleaseByVersion(c.env.DB, app.id, version);
-  if (!release || release.status !== 'published') {
+  const { release: full, settings } = await fetchReleasePageData(c.env.DB, app.id, version);
+  if (!full || full.status !== 'published') {
     return c.notFound();
   }
 
-  const full = await getRelease(c.env.DB, app.id, release.id);
-  if (!full) return c.notFound();
-
-  const settings = await getAllAppSettings(c.env.DB, app.id);
   const projectName = settings['project_name'] || 'Changelog';
   const projectDescription = settings['project_description'] || '';
   const logoKey = settings['logo_image_key'] || '';
@@ -239,7 +233,7 @@ const releasePage: PublicHandler = async (c) => {
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
+  response.headers.set('Cache-Control', pageCacheControl(c.env));
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -248,7 +242,7 @@ const releasePage: PublicHandler = async (c) => {
 // ─── Embeddable Widget ──────────────────────────────────
 
 const embedPage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw);
+  const cached = await getCachedPage(c.req.raw, c.env);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -274,7 +268,7 @@ const embedPage: PublicHandler = async (c) => {
     </EmbedLayout>,
   );
 
-  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
+  response.headers.set('Cache-Control', pageCacheControl(c.env));
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -283,7 +277,7 @@ const embedPage: PublicHandler = async (c) => {
 // ─── Embed JSON API (public, no auth) ───────────────────
 
 const embedJson: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw);
+  const cached = await getCachedPage(c.req.raw, c.env);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -298,7 +292,7 @@ const embedJson: PublicHandler = async (c) => {
   const data = buildEmbedJson(changelog, url.origin, changelogUrl);
 
   const response = c.json(data);
-  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
+  response.headers.set('Cache-Control', pageCacheControl(c.env));
   response.headers.set('Access-Control-Allow-Origin', '*');
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
@@ -308,7 +302,7 @@ const embedJson: PublicHandler = async (c) => {
 // ─── RSS Feed ───────────────────────────────────────────
 
 const feedXml: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw);
+  const cached = await getCachedPage(c.req.raw, c.env);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -330,7 +324,7 @@ const feedXml: PublicHandler = async (c) => {
 
   const response = await c.body(xml, 200, {
     'Content-Type': 'application/xml; charset=utf-8',
-    'Cache-Control': PUBLIC_PAGE_CACHE_CONTROL,
+    'Cache-Control': pageCacheControl(c.env),
   });
 
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));

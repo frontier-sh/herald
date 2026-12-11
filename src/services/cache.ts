@@ -5,21 +5,42 @@
 // request therefore clears one colo and leaves every other one holding its copy.
 // Two things keep the rest of the network fresh:
 //
-//  1. Every cached page carries a short edge lifetime (PUBLIC_PAGE_CACHE_CONTROL),
-//     so any copy a purge misses expires within a minute on its own.
-//  2. When CACHE_PURGE_ZONE_ID and CACHE_PURGE_API_TOKEN are set, purges also go
-//     to the zone purge-by-URL API, which clears every data centre at once.
+//  1. When CACHE_PURGE_ZONE_ID and CACHE_PURGE_API_TOKEN are set, purges also go
+//     to the zone purge-by-URL API, which clears every data centre at once, and
+//     pages are cached for a day.
+//  2. Without them, cached pages carry a one-minute edge lifetime, so a copy the
+//     purge could not reach expires within a minute on its own.
 
 import type { App } from '../db/schema';
 
 /**
- * Cache-Control for every cached public page (changelog, embed, embed.json,
- * feed, release permalinks). `s-maxage` bounds how long any data centre serves
- * a copy that no purge reached; one re-render per page per colo per minute is
- * cheap. Browsers ignore `s-maxage`, and with no `max-age` they keep no copy.
+ * Edge lifetime of a cached public page (changelog, embed, embed.json, feed,
+ * release permalinks) when only this data centre can be purged. Copies in other
+ * data centres expire within a minute; a re-render per page per colo per
+ * minute is cheap.
  */
 export const PUBLIC_PAGE_EDGE_TTL_SECONDS = 60;
-export const PUBLIC_PAGE_CACHE_CONTROL = `public, s-maxage=${PUBLIC_PAGE_EDGE_TTL_SECONDS}`;
+
+/**
+ * Edge lifetime when zone purge is configured. Purges then reach every data
+ * centre, so a page can stay cached much longer and readers in quiet regions
+ * still get cache hits. A day still bounds a purge that fails (an expired
+ * token, say).
+ */
+export const PURGED_PAGE_EDGE_TTL_SECONDS = 86_400;
+
+/** How long a cached public page may live at the edge for this deployment. */
+export function pageEdgeTtl(env: CachePurgeSecrets): number {
+  return zonePurgeConfig(env) ? PURGED_PAGE_EDGE_TTL_SECONDS : PUBLIC_PAGE_EDGE_TTL_SECONDS;
+}
+
+/**
+ * Cache-Control for every cached public page. Browsers ignore `s-maxage`, and
+ * with no `max-age` they keep no copy of their own, so only the edge caches it.
+ */
+export function pageCacheControl(env: CachePurgeSecrets): string {
+  return `public, s-maxage=${pageEdgeTtl(env)}`;
+}
 
 /**
  * Same rule as appBasePath() in ./apps — inlined so this module has no runtime
@@ -155,11 +176,12 @@ export function sMaxAge(cacheControl: string | null): number | null {
 
 /**
  * Whether a cached page was stored under a longer edge lifetime than pages get
- * now — the year-long `s-maxage` this module used to set.
+ * now: the year-long `s-maxage` this module used to set, or the day-long one
+ * from before the zone purge secrets were removed.
  */
-export function outlivesPagePolicy(cached: Response): boolean {
+export function outlivesPagePolicy(cached: Response, maxTtl: number): boolean {
   const ttl = sMaxAge(cached.headers.get('Cache-Control'));
-  return ttl !== null && ttl > PUBLIC_PAGE_EDGE_TTL_SECONDS;
+  return ttl !== null && ttl > maxTtl;
 }
 
 /**
@@ -168,11 +190,14 @@ export function outlivesPagePolicy(cached: Response): boolean {
  * so deploying this clears the old year-long copies in each data centre on the
  * first request there, without a manual purge.
  */
-export async function getCachedPage(request: Request): Promise<Response | undefined> {
+export async function getCachedPage(
+  request: Request,
+  env: CachePurgeSecrets,
+): Promise<Response | undefined> {
   const cache = (caches as any).default as Cache;
   const response = await cache.match(request);
   if (!response) return undefined;
-  if (outlivesPagePolicy(response)) {
+  if (outlivesPagePolicy(response, pageEdgeTtl(env))) {
     await cache.delete(request);
     return undefined;
   }

@@ -9,8 +9,8 @@
  *
  * The Workers Cache API is local to one data centre, so a purge from an API
  * request only clears that colo. The tests below pin the two things that keep
- * every other colo fresh: a short edge lifetime on cached pages, and the zone
- * purge-by-URL call when CACHE_PURGE_ZONE_ID and CACHE_PURGE_API_TOKEN are set.
+ * every other colo fresh: the zone purge-by-URL call when CACHE_PURGE_ZONE_ID
+ * and CACHE_PURGE_API_TOKEN are set, and otherwise a one-minute edge lifetime.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,8 +24,10 @@ import {
   purgeReleasePages,
   getCachedPage,
   sMaxAge,
-  PUBLIC_PAGE_CACHE_CONTROL,
+  pageCacheControl,
+  pageEdgeTtl,
   PUBLIC_PAGE_EDGE_TTL_SECONDS,
+  PURGED_PAGE_EDGE_TTL_SECONDS,
   ZONE_PURGE_BATCH_SIZE,
 } from '../src/services/cache.ts';
 import type { App } from '../src/db/schema.ts';
@@ -152,12 +154,21 @@ test('release permalink URLs sit under the app base path, version encoded', () =
 
 // ─── Cache policy ───────────────────────────────────────
 
-test('public pages expire from the edge within about a minute', () => {
-  const ttl = sMaxAge(PUBLIC_PAGE_CACHE_CONTROL);
-  assert.equal(ttl, PUBLIC_PAGE_EDGE_TTL_SECONDS);
-  assert.ok(ttl !== null && ttl <= 60, `s-maxage is ${ttl}`);
+test('without global purge, public pages expire from the edge within a minute', () => {
+  const cc = pageCacheControl({});
+  assert.equal(sMaxAge(cc), PUBLIC_PAGE_EDGE_TTL_SECONDS);
+  assert.ok(PUBLIC_PAGE_EDGE_TTL_SECONDS <= 60);
   // No max-age: browsers must not keep their own copy past a publish.
-  assert.ok(!/(^|[\s,])max-age/.test(PUBLIC_PAGE_CACHE_CONTROL));
+  assert.ok(!/(^|[\s,])max-age/.test(cc));
+});
+
+test('with global purge, public pages stay cached for a day at most', () => {
+  const cc = pageCacheControl(SECRETS);
+  assert.equal(sMaxAge(cc), PURGED_PAGE_EDGE_TTL_SECONDS);
+  assert.equal(PURGED_PAGE_EDGE_TTL_SECONDS, 86_400);
+  assert.ok(!/(^|[\s,])max-age/.test(cc));
+  // Half-configured is not configured.
+  assert.equal(pageEdgeTtl({ CACHE_PURGE_ZONE_ID: 'zone123' }), PUBLIC_PAGE_EDGE_TTL_SECONDS);
 });
 
 test('sMaxAge reads the directive wherever it sits', () => {
@@ -167,31 +178,45 @@ test('sMaxAge reads the directive wherever it sits', () => {
   assert.equal(sMaxAge(null), null);
 });
 
+const LEGACY = 'public, s-maxage=31536000, stale-while-revalidate=60';
+
+async function cachedWith(cache: FakeCache, url: string, cacheControl: string, body = 'x') {
+  await cache.put(url, new Response(body, { headers: { 'Cache-Control': cacheControl } }));
+}
+
 test('a page cached under the old year-long policy is dropped, not served', async () => {
-  await withRuntime(async (cache) => {
-    const url = 'https://changelog.example.com/embed.json';
-    await cache.put(
-      url,
-      new Response('old', {
-        headers: { 'Cache-Control': 'public, s-maxage=31536000, stale-while-revalidate=60' },
-      }),
-    );
-    assert.equal(await getCachedPage(new Request(url)), undefined);
-    assert.deepEqual(cache.deleted, [url]);
-    assert.equal(cache.store.has(url), false);
-  });
+  for (const env of [{}, SECRETS]) {
+    await withRuntime(async (cache) => {
+      const url = 'https://changelog.example.com/embed.json';
+      await cachedWith(cache, url, LEGACY);
+      assert.equal(await getCachedPage(new Request(url), env), undefined);
+      assert.deepEqual(cache.deleted, [url]);
+      assert.equal(cache.store.has(url), false);
+    });
+  }
 });
 
 test('a page cached under the current policy is served', async () => {
+  for (const env of [{}, SECRETS]) {
+    await withRuntime(async (cache) => {
+      const url = 'https://changelog.example.com/';
+      await cachedWith(cache, url, pageCacheControl(env), 'fresh');
+      const hit = await getCachedPage(new Request(url), env);
+      assert.equal(await hit?.text(), 'fresh');
+      assert.deepEqual(cache.deleted, []);
+    });
+  }
+});
+
+test('day-long copies are dropped once the purge secrets are removed', async () => {
   await withRuntime(async (cache) => {
-    const url = 'https://changelog.example.com/';
-    await cache.put(
-      url,
-      new Response('fresh', { headers: { 'Cache-Control': PUBLIC_PAGE_CACHE_CONTROL } }),
-    );
-    const hit = await getCachedPage(new Request(url));
-    assert.equal(await hit?.text(), 'fresh');
-    assert.deepEqual(cache.deleted, []);
+    const url = 'https://changelog.example.com/feed.xml';
+    await cachedWith(cache, url, pageCacheControl(SECRETS));
+    // Still fine while purging works...
+    assert.ok(await getCachedPage(new Request(url), SECRETS));
+    // ...but without it nothing could clear them, so they go.
+    assert.equal(await getCachedPage(new Request(url), {}), undefined);
+    assert.deepEqual(cache.deleted, [url]);
   });
 });
 

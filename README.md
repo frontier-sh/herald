@@ -75,7 +75,7 @@ Then set the `BASE_URL` var (in the dashboard, or `wrangler secret put`) to your
 
 Herald caches its public pages (changelog, embed, `embed.json`, RSS feed, release permalinks) at the edge. That cache is kept per Cloudflare data centre, so when you publish, Herald can only clear the copy in the data centre that handled the publish. Every other copy expires within a minute (`s-maxage=60`), so a change reaches readers everywhere in about a minute with no setup.
 
-To make changes show up everywhere within seconds, let Herald purge the cache across Cloudflare's whole network. This only applies to a custom domain, because a `workers.dev` address has no zone to purge.
+To make changes show up everywhere within seconds, let Herald purge the cache across Cloudflare's whole network. Because purges then reach every data centre, Herald also keeps cached pages for up to a day instead of a minute, so readers in quieter regions get cached pages more often. This only applies to a custom domain, because a `workers.dev` address has no zone to purge.
 
 1. Create an API token under **My Profile > API Tokens > Create Token > Custom token** with the **Zone > Cache Purge > Purge** permission, limited to your custom domain's zone.
 2. Copy the zone's **Zone ID** from its **Overview** page in the dashboard.
@@ -88,7 +88,7 @@ To make changes show up everywhere within seconds, let Herald purge the cache ac
 
 Purged URLs are built on `BASE_URL`, or on the host the change came in on when `BASE_URL` is unset. If anything publishes through the `workers.dev` address, set `BASE_URL` to your custom origin so the purge names the URLs readers actually load.
 
-Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error and the cached copies still expire within a minute.
+Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error, and copies it missed can stay up to a day. If you remove the secrets, Herald goes back to one-minute caching and drops the day-long copies the next time each is read.
 
 ## Local development
 
