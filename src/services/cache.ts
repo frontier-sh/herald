@@ -1,6 +1,25 @@
-// Edge caching for public pages using Cloudflare Cache API
+// Edge caching for public pages using the Cloudflare Cache API.
+//
+// The Cache API (`caches.default`) is local to one data centre: `put`, `match`
+// and `delete` only touch the colo that runs the Worker. A purge from an API
+// request therefore clears one colo and leaves every other one holding its copy.
+// Two things keep the rest of the network fresh:
+//
+//  1. Every cached page carries a short edge lifetime (PUBLIC_PAGE_CACHE_CONTROL),
+//     so any copy a purge misses expires within a minute on its own.
+//  2. When CACHE_PURGE_ZONE_ID and CACHE_PURGE_API_TOKEN are set, purges also go
+//     to the zone purge-by-URL API, which clears every data centre at once.
 
 import type { App } from '../db/schema';
+
+/**
+ * Cache-Control for every cached public page (changelog, embed, embed.json,
+ * feed, release permalinks). `s-maxage` bounds how long any data centre serves
+ * a copy that no purge reached; one re-render per page per colo per minute is
+ * cheap. Browsers ignore `s-maxage`, and with no `max-age` they keep no copy.
+ */
+export const PUBLIC_PAGE_EDGE_TTL_SECONDS = 60;
+export const PUBLIC_PAGE_CACHE_CONTROL = `public, s-maxage=${PUBLIC_PAGE_EDGE_TTL_SECONDS}`;
 
 /**
  * Same rule as appBasePath() in ./apps — inlined so this module has no runtime
@@ -32,13 +51,131 @@ export function cachedPathsForApp(app: App): string[] {
 }
 
 /** Cache key path for one release permalink of an app. */
-function releasePath(app: App, version: string): string {
+export function releasePath(app: App, version: string): string {
   return `${basePathOf(app)}/releases/${encodeURIComponent(version)}`;
 }
+
+/** Full URLs of an app's shared public pages, as stored in the cache. */
+export function publicPageUrls(baseUrl: string, app: App): string[] {
+  return cachedPathsForApp(app).map((path) => baseUrl + path);
+}
+
+/** Full URLs of the permalink pages for the given versions of one app. */
+export function releasePageUrls(baseUrl: string, app: App, versions: string[]): string[] {
+  return versions.map((v) => baseUrl + releasePath(app, v));
+}
+
+// ─── Global purge (zone purge-by-URL API) ───────────────
+
+/** The optional secrets that turn on global purges. */
+export interface CachePurgeSecrets {
+  CACHE_PURGE_ZONE_ID?: string;
+  CACHE_PURGE_API_TOKEN?: string;
+}
+
+export interface ZonePurgeConfig {
+  zoneId: string;
+  apiToken: string;
+}
+
+/** Zone purge settings, or null when either secret is missing. */
+export function zonePurgeConfig(env: CachePurgeSecrets): ZonePurgeConfig | null {
+  const zoneId = env.CACHE_PURGE_ZONE_ID?.trim();
+  const apiToken = env.CACHE_PURGE_API_TOKEN?.trim();
+  if (!zoneId || !apiToken) return null;
+  return { zoneId, apiToken };
+}
+
+/**
+ * URLs per purge_cache call. Current plans accept 100, but 30 is the lowest cap
+ * any plan has had, and real purges here are a handful of URLs.
+ */
+export const ZONE_PURGE_BATCH_SIZE = 30;
+
+/**
+ * Purge URLs from every Cloudflare data centre through the zone purge-by-URL
+ * API. Failures are logged, not thrown: callers run this in waitUntil, and the
+ * short edge lifetime still bounds how long a copy it missed can live.
+ */
+export async function purgeFromZone(config: ZonePurgeConfig, urls: string[]): Promise<void> {
+  const endpoint = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(config.zoneId)}/purge_cache`;
+  const batches: string[][] = [];
+  for (let i = 0; i < urls.length; i += ZONE_PURGE_BATCH_SIZE) {
+    batches.push(urls.slice(i, i + ZONE_PURGE_BATCH_SIZE));
+  }
+  await Promise.all(
+    batches.map(async (files) => {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ files }),
+        });
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '');
+          console.error(`Zone cache purge failed (HTTP ${res.status}): ${detail.slice(0, 500)}`);
+        }
+      } catch (err) {
+        console.error('Zone cache purge failed:', err);
+      }
+    }),
+  );
+}
+
+/**
+ * Drop URLs from the cache: from this data centre's Cache API store right away,
+ * and from every data centre when zone purge is configured.
+ */
+export async function purgeUrls(env: CachePurgeSecrets, urls: string[]): Promise<void> {
+  if (urls.length === 0) return;
+  const cache = (caches as any).default as Cache;
+  const zone = zonePurgeConfig(env);
+  await Promise.all([
+    ...urls.map((url) => cache.delete(new Request(url))),
+    zone ? purgeFromZone(zone, urls) : Promise.resolve(),
+  ]);
+}
+
+// ─── Read / write ───────────────────────────────────────
 
 export async function getCachedResponse(request: Request): Promise<Response | undefined> {
   const cache = (caches as any).default as Cache;
   const response = await cache.match(request);
+  return response;
+}
+
+/** The `s-maxage` of a Cache-Control value, or null when it has none. */
+export function sMaxAge(cacheControl: string | null): number | null {
+  const match = cacheControl?.match(/(?:^|[\s,])s-maxage\s*=\s*"?(\d+)/i);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Whether a cached page was stored under a longer edge lifetime than pages get
+ * now — the year-long `s-maxage` this module used to set.
+ */
+export function outlivesPagePolicy(cached: Response): boolean {
+  const ttl = sMaxAge(cached.headers.get('Cache-Control'));
+  return ttl !== null && ttl > PUBLIC_PAGE_EDGE_TTL_SECONDS;
+}
+
+/**
+ * Cached copy of a public page, or undefined on a miss. A copy stored with a
+ * longer edge lifetime than the current policy counts as a miss and is dropped,
+ * so deploying this clears the old year-long copies in each data centre on the
+ * first request there, without a manual purge.
+ */
+export async function getCachedPage(request: Request): Promise<Response | undefined> {
+  const cache = (caches as any).default as Cache;
+  const response = await cache.match(request);
+  if (!response) return undefined;
+  if (outlivesPagePolicy(response)) {
+    await cache.delete(request);
+    return undefined;
+  }
   return response;
 }
 
@@ -47,28 +184,31 @@ export async function cacheResponse(request: Request, response: Response): Promi
   await cache.put(request, response.clone());
 }
 
+// ─── Purges by page ─────────────────────────────────────
+
 /** Drop the cached changelog, embed, embed.json and feed for one app. */
-export async function purgePublicCache(baseUrl: string, app: App): Promise<void> {
-  const cache = (caches as any).default as Cache;
-  await Promise.all(
-    cachedPathsForApp(app).map((path) => cache.delete(new Request(baseUrl + path))),
-  );
+export async function purgePublicCache(
+  env: CachePurgeSecrets,
+  baseUrl: string,
+  app: App,
+): Promise<void> {
+  await purgeUrls(env, publicPageUrls(baseUrl, app));
 }
 
 /** Drop the cached permalink pages for the given versions of one app. */
 export async function purgeReleasePages(
+  env: CachePurgeSecrets,
   baseUrl: string,
   app: App,
   versions: string[],
 ): Promise<void> {
-  if (versions.length === 0) return;
-  const cache = (caches as any).default as Cache;
-  await Promise.all(
-    versions.map((v) => cache.delete(new Request(baseUrl + releasePath(app, v)))),
-  );
+  await purgeUrls(env, releasePageUrls(baseUrl, app, versions));
 }
 
-export async function purgeImageCache(baseUrl: string, imageKey: string): Promise<void> {
-  const cache = (caches as any).default as Cache;
-  await cache.delete(new Request(`${baseUrl}/images/${imageKey}`));
+export async function purgeImageCache(
+  env: CachePurgeSecrets,
+  baseUrl: string,
+  imageKey: string,
+): Promise<void> {
+  await purgeUrls(env, [`${baseUrl}/images/${imageKey}`]);
 }

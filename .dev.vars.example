@@ -4,3 +4,9 @@
 # Public origin of the deployment. Auto-detected from the request if unset;
 # set it when you need stable absolute URLs locally (e.g. behind a tunnel).
 BASE_URL=
+
+# Optional: purge public pages from every Cloudflare data centre after a change.
+# Set both, as secrets in production (`wrangler secret put`). See the README's
+# "Instant global cache purge" section. Unset, cached pages expire within a minute.
+# CACHE_PURGE_ZONE_ID=
+# CACHE_PURGE_API_TOKEN=

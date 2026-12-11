@@ -71,6 +71,25 @@ By default the Worker is served at `https://herald.<your-subdomain>.workers.dev`
 
 Then set the `BASE_URL` var (in the dashboard, or `wrangler secret put`) to your custom origin (e.g. `https://changelog.example.com`) so RSS/canonical links and the AI-summary cache purge use the right host.
 
+### Instant global cache purge (optional)
+
+Herald caches its public pages (changelog, embed, `embed.json`, RSS feed, release permalinks) at the edge. That cache is kept per Cloudflare data centre, so when you publish, Herald can only clear the copy in the data centre that handled the publish. Every other copy expires within a minute (`s-maxage=60`), so a change reaches readers everywhere in about a minute with no setup.
+
+To make changes show up everywhere within seconds, let Herald purge the cache across Cloudflare's whole network. This only applies to a custom domain, because a `workers.dev` address has no zone to purge.
+
+1. Create an API token under **My Profile > API Tokens > Create Token > Custom token** with the **Zone > Cache Purge > Purge** permission, limited to your custom domain's zone.
+2. Copy the zone's **Zone ID** from its **Overview** page in the dashboard.
+3. Add both values to the Worker as secrets, in the dashboard (**Workers & Pages > herald > Settings > Variables and Secrets**) or with Wrangler:
+
+   ```sh
+   npx wrangler secret put CACHE_PURGE_ZONE_ID
+   npx wrangler secret put CACHE_PURGE_API_TOKEN
+   ```
+
+Purged URLs are built on `BASE_URL`, or on the host the change came in on when `BASE_URL` is unset. If anything publishes through the `workers.dev` address, set `BASE_URL` to your custom origin so the purge names the URLs readers actually load.
+
+Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error and the cached copies still expire within a minute.
+
 ## Local development
 
 ```sh
@@ -337,6 +356,8 @@ you want to choose it yourself.
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `BASE_URL` | No | Public origin of the deployment (e.g. `https://changelog.example.com`). Auto-detected from the incoming request if unset. |
+| `CACHE_PURGE_ZONE_ID` | No | Secret. Zone ID of your custom domain. With `CACHE_PURGE_API_TOKEN`, purges public pages from every Cloudflare data centre after a change. See [Instant global cache purge](#instant-global-cache-purge-optional). |
+| `CACHE_PURGE_API_TOKEN` | No | Secret. API token with the **Zone > Cache Purge** permission for that zone. |
 
 GitHub App credentials and the repo access gate are stored in D1 (table `github_app_config`), populated by the in-app setup wizard. There are no GitHub-related env vars to set.
 

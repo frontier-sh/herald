@@ -1,20 +1,38 @@
 /**
- * Tests for edge-cache path derivation.
+ * Tests for the edge cache: purge paths, the page cache policy, and global purges.
  *
  * Run with: npm test  (node --test, native TypeScript — no extra deps).
  *
  * The cache is keyed by full URL, so the purge paths have to match the URLs the
  * public router actually serves: the default app at the site root, every other
  * app under its slug.
+ *
+ * The Workers Cache API is local to one data centre, so a purge from an API
+ * request only clears that colo. The tests below pin the two things that keep
+ * every other colo fresh: a short edge lifetime on cached pages, and the zone
+ * purge-by-URL call when CACHE_PURGE_ZONE_ID and CACHE_PURGE_API_TOKEN are set.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cachedPathsForApp } from '../src/services/cache.ts';
+import {
+  cachedPathsForApp,
+  publicPageUrls,
+  releasePageUrls,
+  zonePurgeConfig,
+  purgeUrls,
+  purgePublicCache,
+  purgeReleasePages,
+  getCachedPage,
+  sMaxAge,
+  PUBLIC_PAGE_CACHE_CONTROL,
+  PUBLIC_PAGE_EDGE_TTL_SECONDS,
+  ZONE_PURGE_BATCH_SIZE,
+} from '../src/services/cache.ts';
 import type { App } from '../src/db/schema.ts';
 
-function makeApp(slug: string, isDefault: boolean): App {
+function makeApp(slug: string, isDefault: boolean, id = 1): App {
   return {
-    id: 1,
+    id,
     slug,
     name: slug,
     description: '',
@@ -23,6 +41,64 @@ function makeApp(slug: string, isDefault: boolean): App {
     updated_at: '2026-01-01 00:00:00',
   };
 }
+
+// ─── Fakes for the Workers runtime ──────────────────────
+
+/** In-memory stand-in for `caches.default`, keyed by URL like the real one. */
+class FakeCache {
+  store = new Map<string, Response>();
+  deleted: string[] = [];
+  async match(req: Request | string) {
+    const r = this.store.get(typeof req === 'string' ? req : req.url);
+    return r?.clone();
+  }
+  async put(req: Request | string, res: Response) {
+    this.store.set(typeof req === 'string' ? req : req.url, res);
+  }
+  async delete(req: Request | string) {
+    const url = typeof req === 'string' ? req : req.url;
+    this.deleted.push(url);
+    return this.store.delete(url);
+  }
+}
+
+interface FetchCall {
+  url: string;
+  init: RequestInit;
+}
+
+/**
+ * Run `fn` with a fake `caches.default` and a fake `fetch` that records calls
+ * and answers with `respond`.
+ */
+async function withRuntime(
+  fn: (cache: FakeCache, calls: FetchCall[]) => Promise<void>,
+  respond: () => Response | Promise<Response> = () => Response.json({ success: true }),
+): Promise<void> {
+  const g = globalThis as any;
+  const savedCaches = g.caches;
+  const savedFetch = g.fetch;
+  const savedError = console.error;
+  const cache = new FakeCache();
+  const calls: FetchCall[] = [];
+  g.caches = { default: cache };
+  g.fetch = async (url: string, init: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return respond();
+  };
+  console.error = () => {};
+  try {
+    await fn(cache, calls);
+  } finally {
+    g.caches = savedCaches;
+    g.fetch = savedFetch;
+    console.error = savedError;
+  }
+}
+
+const SECRETS = { CACHE_PURGE_ZONE_ID: 'zone123', CACHE_PURGE_API_TOKEN: 'tok' };
+
+// ─── Paths ──────────────────────────────────────────────
 
 test('the default app keeps the pre-multi-app root paths', () => {
   assert.deepEqual(cachedPathsForApp(makeApp('default', true)), [
@@ -52,4 +128,167 @@ test('apps never share a cached path', () => {
   const a = cachedPathsForApp(makeApp('tiller', false));
   const b = cachedPathsForApp(makeApp('tiller-2', false));
   assert.equal(a.filter((p) => b.includes(p)).length, 0);
+});
+
+test('public page URLs are the cached paths on the base URL', () => {
+  assert.deepEqual(publicPageUrls('https://changelog.example.com', makeApp('default', true)), [
+    'https://changelog.example.com/',
+    'https://changelog.example.com/embed',
+    'https://changelog.example.com/embed.json',
+    'https://changelog.example.com/feed.xml',
+  ]);
+});
+
+test('release permalink URLs sit under the app base path, version encoded', () => {
+  const base = 'https://changelog.example.com';
+  assert.deepEqual(releasePageUrls(base, makeApp('default', true), ['v1.1.25']), [
+    'https://changelog.example.com/releases/v1.1.25',
+  ]);
+  assert.deepEqual(releasePageUrls(base, makeApp('worker', false), ['worker-v0.1.75', 'a b']), [
+    'https://changelog.example.com/worker/releases/worker-v0.1.75',
+    'https://changelog.example.com/worker/releases/a%20b',
+  ]);
+});
+
+// ─── Cache policy ───────────────────────────────────────
+
+test('public pages expire from the edge within about a minute', () => {
+  const ttl = sMaxAge(PUBLIC_PAGE_CACHE_CONTROL);
+  assert.equal(ttl, PUBLIC_PAGE_EDGE_TTL_SECONDS);
+  assert.ok(ttl !== null && ttl <= 60, `s-maxage is ${ttl}`);
+  // No max-age: browsers must not keep their own copy past a publish.
+  assert.ok(!/(^|[\s,])max-age/.test(PUBLIC_PAGE_CACHE_CONTROL));
+});
+
+test('sMaxAge reads the directive wherever it sits', () => {
+  assert.equal(sMaxAge('public, s-maxage=31536000, stale-while-revalidate=60'), 31536000);
+  assert.equal(sMaxAge('S-MAXAGE=5'), 5);
+  assert.equal(sMaxAge('public, max-age=3600'), null);
+  assert.equal(sMaxAge(null), null);
+});
+
+test('a page cached under the old year-long policy is dropped, not served', async () => {
+  await withRuntime(async (cache) => {
+    const url = 'https://changelog.example.com/embed.json';
+    await cache.put(
+      url,
+      new Response('old', {
+        headers: { 'Cache-Control': 'public, s-maxage=31536000, stale-while-revalidate=60' },
+      }),
+    );
+    assert.equal(await getCachedPage(new Request(url)), undefined);
+    assert.deepEqual(cache.deleted, [url]);
+    assert.equal(cache.store.has(url), false);
+  });
+});
+
+test('a page cached under the current policy is served', async () => {
+  await withRuntime(async (cache) => {
+    const url = 'https://changelog.example.com/';
+    await cache.put(
+      url,
+      new Response('fresh', { headers: { 'Cache-Control': PUBLIC_PAGE_CACHE_CONTROL } }),
+    );
+    const hit = await getCachedPage(new Request(url));
+    assert.equal(await hit?.text(), 'fresh');
+    assert.deepEqual(cache.deleted, []);
+  });
+});
+
+// ─── Global purge ───────────────────────────────────────
+
+test('zone purge is off unless both secrets are set', () => {
+  assert.equal(zonePurgeConfig({}), null);
+  assert.equal(zonePurgeConfig({ CACHE_PURGE_ZONE_ID: 'z' }), null);
+  assert.equal(zonePurgeConfig({ CACHE_PURGE_API_TOKEN: 't' }), null);
+  assert.equal(zonePurgeConfig({ CACHE_PURGE_ZONE_ID: ' ', CACHE_PURGE_API_TOKEN: 't' }), null);
+  assert.deepEqual(zonePurgeConfig({ CACHE_PURGE_ZONE_ID: ' z ', CACHE_PURGE_API_TOKEN: 't\n' }), {
+    zoneId: 'z',
+    apiToken: 't',
+  });
+});
+
+test('without the secrets a purge clears this data centre only', async () => {
+  await withRuntime(async (cache, calls) => {
+    await purgePublicCache({}, 'https://changelog.example.com', makeApp('default', true));
+    assert.deepEqual(cache.deleted, publicPageUrls('https://changelog.example.com', makeApp('default', true)));
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('with the secrets a purge also clears every data centre by URL', async () => {
+  await withRuntime(async (cache, calls) => {
+    const app = makeApp('default', true);
+    await purgePublicCache(SECRETS, 'https://changelog.example.com', app);
+
+    const urls = publicPageUrls('https://changelog.example.com', app);
+    assert.deepEqual(cache.deleted, urls);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://api.cloudflare.com/client/v4/zones/zone123/purge_cache');
+    assert.equal(calls[0].init.method, 'POST');
+    const headers = new Headers(calls[0].init.headers);
+    assert.equal(headers.get('Authorization'), 'Bearer tok');
+    assert.equal(headers.get('Content-Type'), 'application/json');
+    assert.deepEqual(JSON.parse(String(calls[0].init.body)), { files: urls });
+  });
+});
+
+test("a global purge covers only the calling app's pages, slug paths included", async () => {
+  await withRuntime(async (_cache, calls) => {
+    const app = makeApp('worker', false, 2);
+    await purgePublicCache(SECRETS, 'https://changelog.example.com', app);
+    await purgeReleasePages(SECRETS, 'https://changelog.example.com', app, ['worker-v0.1.75']);
+
+    const files = calls.flatMap((c) => JSON.parse(String(c.init.body)).files as string[]);
+    assert.deepEqual(files, [
+      'https://changelog.example.com/worker',
+      'https://changelog.example.com/worker/embed',
+      'https://changelog.example.com/worker/embed.json',
+      'https://changelog.example.com/worker/feed.xml',
+      'https://changelog.example.com/worker/releases/worker-v0.1.75',
+    ]);
+    // Nothing at the site root, which belongs to the default app.
+    assert.ok(!files.some((f) => f === 'https://changelog.example.com/'));
+  });
+});
+
+test('long purge lists are split into batches the API accepts', async () => {
+  await withRuntime(async (cache, calls) => {
+    const versions = Array.from({ length: ZONE_PURGE_BATCH_SIZE * 2 + 5 }, (_, i) => `v1.0.${i}`);
+    await purgeReleasePages(SECRETS, 'https://x.test', makeApp('default', true), versions);
+
+    assert.equal(cache.deleted.length, versions.length);
+    const sizes = calls.map((c) => JSON.parse(String(c.init.body)).files.length);
+    assert.deepEqual(sizes, [ZONE_PURGE_BATCH_SIZE, ZONE_PURGE_BATCH_SIZE, 5]);
+    const files = calls.flatMap((c) => JSON.parse(String(c.init.body)).files);
+    assert.deepEqual(files, releasePageUrls('https://x.test', makeApp('default', true), versions));
+  });
+});
+
+test('an empty purge makes no calls', async () => {
+  await withRuntime(async (cache, calls) => {
+    await purgeReleasePages(SECRETS, 'https://x.test', makeApp('default', true), []);
+    assert.equal(cache.deleted.length, 0);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('a failed zone purge is logged, not thrown, and the local purge still runs', async () => {
+  await withRuntime(
+    async (cache, calls) => {
+      await purgeUrls(SECRETS, ['https://x.test/']);
+      assert.deepEqual(cache.deleted, ['https://x.test/']);
+      assert.equal(calls.length, 1);
+    },
+    () => new Response('{"success":false}', { status: 403 }),
+  );
+  await withRuntime(
+    async (cache) => {
+      await purgeUrls(SECRETS, ['https://x.test/']);
+      assert.deepEqual(cache.deleted, ['https://x.test/']);
+    },
+    () => {
+      throw new Error('network down');
+    },
+  );
 });

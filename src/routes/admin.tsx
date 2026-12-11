@@ -145,12 +145,12 @@ const NEW_APP_SETTINGS: Record<string, string> = {
 // below only purges the shared pages, so handlers that change branding must
 // also purge every published release page of that app.
 async function purgeReleaseDetailPages(
-  db: Bindings['DB'],
+  env: Bindings,
   baseUrl: string,
   app: App,
 ): Promise<void> {
-  const releases = await listReleases(db, app.id, { status: 'published' });
-  await purgeReleasePages(baseUrl, app, releases.map((r) => r.version));
+  const releases = await listReleases(env.DB, app.id, { status: 'published' });
+  await purgeReleasePages(env, baseUrl, app, releases.map((r) => r.version));
 }
 
 /** Shared admin chrome props — sidebar branding plus the app switcher. */
@@ -246,7 +246,7 @@ admin.use('/*', async (c, next) => {
     const status = c.res.status;
     const app = c.get('currentApp');
     if (app && ((status >= 200 && status < 400) || status === 302)) {
-      c.executionCtx.waitUntil(purgePublicCache(requestBaseUrl(c), app));
+      c.executionCtx.waitUntil(purgePublicCache(c.env, requestBaseUrl(c), app));
     }
   }
 });
@@ -493,11 +493,11 @@ admin.post('/apps/:id', async (c) => {
     // public pages, so every page of it is stale, release permalinks included.
     // When the slug changed the app also moved, so both address forms are purged.
     const baseUrl = requestBaseUrl(c);
-    c.executionCtx.waitUntil(purgePublicCache(baseUrl, existing));
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, existing));
+    c.executionCtx.waitUntil(purgePublicCache(c.env, baseUrl, existing));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, existing));
     if (updated && updated.slug !== existing.slug) {
-      c.executionCtx.waitUntil(purgePublicCache(baseUrl, updated));
-      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, updated));
+      c.executionCtx.waitUntil(purgePublicCache(c.env, baseUrl, updated));
+      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, updated));
     }
 
     setFlash(c, 'success', `App "${name}" updated successfully.`);
@@ -543,8 +543,8 @@ admin.post('/apps/:id/default', async (c) => {
 
     const purgeAll = async (variants: App[]) => {
       for (const variant of variants) {
-        await purgePublicCache(baseUrl, variant);
-        await purgeReleasePages(baseUrl, variant, versions.get(variant.id) ?? []);
+        await purgePublicCache(c.env, baseUrl, variant);
+        await purgeReleasePages(c.env, baseUrl, variant, versions.get(variant.id) ?? []);
       }
     };
 
@@ -593,9 +593,9 @@ admin.post('/apps/:id/delete', async (c) => {
       return c.redirect('/admin/apps');
     }
 
-    c.executionCtx.waitUntil(purgePublicCache(baseUrl, app));
+    c.executionCtx.waitUntil(purgePublicCache(c.env, baseUrl, app));
     c.executionCtx.waitUntil(
-      purgeReleasePages(baseUrl, app, releases.map((r) => r.version)),
+      purgeReleasePages(c.env, baseUrl, app, releases.map((r) => r.version)),
     );
 
     // Deleting the app you were working in drops you back to the default one.
@@ -844,7 +844,7 @@ admin.post('/entries/:id', async (c) => {
 
     const versions = await getReleaseVersionsForEntry(c.env.DB, id);
     if (versions.length > 0) {
-      c.executionCtx.waitUntil(purgeReleasePages(requestBaseUrl(c), app, versions));
+      c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, versions));
     }
 
     setFlash(c, 'success', `Entry "${title}" updated successfully.`);
@@ -872,7 +872,7 @@ admin.post('/entries/:id/delete', async (c) => {
       setFlash(c, 'error', 'Entry not found.');
     } else {
       if (versions.length > 0) {
-        c.executionCtx.waitUntil(purgeReleasePages(requestBaseUrl(c), app, versions));
+        c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, versions));
       }
       setFlash(c, 'success', 'Entry deleted successfully.');
     }
@@ -901,7 +901,7 @@ admin.post('/entries/:id/publish', async (c) => {
     }
     const versions = await getReleaseVersionsForEntry(c.env.DB, id);
     if (versions.length > 0) {
-      c.executionCtx.waitUntil(purgeReleasePages(requestBaseUrl(c), app, versions));
+      c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, versions));
     }
     setFlash(c, 'success', `Entry "${entry.title}" published.`);
     return c.redirect(`/admin/entries/${id}`);
@@ -1219,7 +1219,7 @@ admin.post('/releases', async (c) => {
       c.executionCtx.waitUntil(notifyReleasePublishedWhenReady(c.env, release.id));
     }
 
-    c.executionCtx.waitUntil(purgeReleasePages(requestBaseUrl(c), app, [version]));
+    c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, [version]));
 
     setFlash(c, 'success', `Release "${version}" created successfully.`);
     return c.redirect('/admin/releases');
@@ -1342,7 +1342,7 @@ admin.post('/releases/:id', async (c) => {
       versionsToPurge.add(previous.version);
     }
     c.executionCtx.waitUntil(
-      purgeReleasePages(requestBaseUrl(c), app, [...versionsToPurge]),
+      purgeReleasePages(c.env, requestBaseUrl(c), app, [...versionsToPurge]),
     );
 
     setFlash(c, 'success', `Release "${version}" updated successfully.`);
@@ -1371,7 +1371,7 @@ admin.post('/releases/:id/delete', async (c) => {
     } else {
       if (existing) {
         c.executionCtx.waitUntil(
-          purgeReleasePages(requestBaseUrl(c), app, [existing.version]),
+          purgeReleasePages(c.env, requestBaseUrl(c), app, [existing.version]),
         );
       }
       setFlash(c, 'success', 'Release deleted successfully.');
@@ -1405,7 +1405,7 @@ admin.post('/releases/:id/publish', async (c) => {
       c.executionCtx.waitUntil(notifyReleasePublishedWhenReady(c.env, id));
     }
     c.executionCtx.waitUntil(
-      purgeReleasePages(requestBaseUrl(c), app, [release.version]),
+      purgeReleasePages(c.env, requestBaseUrl(c), app, [release.version]),
     );
     setFlash(c, 'success', `Release "${release.version}" published.`);
     return c.redirect(`/admin/releases/${id}`);
@@ -1710,7 +1710,7 @@ admin.post('/settings/display', async (c) => {
 
     // Timezone & grouping affect every rendered page, including release detail
     // pages which aren't covered by the post-mutation shared-page purge.
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, requestBaseUrl(c), app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, requestBaseUrl(c), app));
 
     setFlash(c, 'success', 'Display settings saved successfully.');
   } catch (err) {
@@ -1733,7 +1733,7 @@ admin.post('/settings/theme', async (c) => {
 
     // Release detail pages also render the theme and are cached separately
     // from the shared pages purged by the post-mutation middleware.
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, requestBaseUrl(c), app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, requestBaseUrl(c), app));
 
     setFlash(c, 'success', 'Theme saved successfully.');
   } catch (err) {
@@ -1756,7 +1756,7 @@ admin.post('/settings/primary-color', async (c) => {
 
     // Release detail pages also render the brand colour and are cached
     // separately from the shared pages purged by the post-mutation middleware.
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, requestBaseUrl(c), app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, requestBaseUrl(c), app));
 
     return c.json({ ok: true, primary_color: color });
   } catch (err) {
@@ -1781,7 +1781,7 @@ admin.post('/settings/visibility', async (c) => {
     // Title/description render on the home changelog; the attribution footer
     // renders on every public surface, including release detail pages which
     // aren't covered by the post-mutation shared-page purge.
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, requestBaseUrl(c), app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, requestBaseUrl(c), app));
 
     return c.json({ ok: true });
   } catch (err) {
@@ -1951,10 +1951,10 @@ admin.post('/images/upload/logo', async (c) => {
     await setAppSetting(c.env.DB, app.id, 'logo_image_key', result.key);
 
     const baseUrl = requestBaseUrl(c);
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
 
     if (existingKey && existingKey !== result.key) {
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
     }
 
     return c.json({ url: `/images/${result.key}` });
@@ -1983,10 +1983,10 @@ admin.post('/images/upload/favicon', async (c) => {
     await setAppSetting(c.env.DB, app.id, 'favicon_image_key', result.key);
 
     const baseUrl = requestBaseUrl(c);
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
 
     if (existingKey && existingKey !== result.key) {
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
     }
 
     return c.json({ url: `/images/${result.key}` });
@@ -2019,10 +2019,10 @@ admin.post('/settings/logo', async (c) => {
     await setAppSetting(c.env.DB, app.id, 'logo_image_key', result.key);
 
     const baseUrl = requestBaseUrl(c);
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
 
     if (existingKey && existingKey !== result.key) {
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
     }
 
     setFlash(c, 'success', 'Logo uploaded successfully.');
@@ -2042,8 +2042,8 @@ admin.post('/settings/logo/remove', async (c) => {
       await deleteImage(c.env.IMAGE_STORE, existingKey);
       await setAppSetting(c.env.DB, app.id, 'logo_image_key', '');
       const baseUrl = requestBaseUrl(c);
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
-      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
     }
     setFlash(c, 'success', 'Logo removed.');
   } catch (err) {
@@ -2076,10 +2076,10 @@ admin.post('/settings/favicon', async (c) => {
     await setAppSetting(c.env.DB, app.id, 'favicon_image_key', result.key);
 
     const baseUrl = requestBaseUrl(c);
-    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+    c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
 
     if (existingKey && existingKey !== result.key) {
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
     }
 
     setFlash(c, 'success', 'Favicon uploaded successfully.');
@@ -2099,8 +2099,8 @@ admin.post('/settings/favicon/remove', async (c) => {
       await deleteImage(c.env.IMAGE_STORE, existingKey);
       await setAppSetting(c.env.DB, app.id, 'favicon_image_key', '');
       const baseUrl = requestBaseUrl(c);
-      c.executionCtx.waitUntil(purgeImageCache(baseUrl, existingKey));
-      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env.DB, baseUrl, app));
+      c.executionCtx.waitUntil(purgeImageCache(c.env, baseUrl, existingKey));
+      c.executionCtx.waitUntil(purgeReleaseDetailPages(c.env, baseUrl, app));
     }
     setFlash(c, 'success', 'Favicon removed.');
   } catch (err) {

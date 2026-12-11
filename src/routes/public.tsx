@@ -8,7 +8,12 @@ import { buildEmbedJson } from '../services/embed-json';
 import { appBasePath } from '../services/apps';
 import { resolveAppFromSlugSegment } from '../services/app-resolver';
 import { generateRSS } from '../services/rss';
-import { getCachedResponse, cacheResponse } from '../services/cache';
+import {
+  getCachedResponse,
+  getCachedPage,
+  cacheResponse,
+  PUBLIC_PAGE_CACHE_CONTROL,
+} from '../services/cache';
 import type { App } from '../db/schema';
 
 import { DEFAULT_FAVICON } from '../views/components/default-favicon';
@@ -126,7 +131,7 @@ pub.get('/embed.js', (c) => {
 // ─── Public Changelog Page ──────────────────────────────
 
 const changelogPage: PublicHandler = async (c) => {
-  const cached = await getCachedResponse(c.req.raw);
+  const cached = await getCachedPage(c.req.raw);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -163,7 +168,7 @@ const changelogPage: PublicHandler = async (c) => {
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', 'public, s-maxage=31536000, stale-while-revalidate=60');
+  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -172,7 +177,7 @@ const changelogPage: PublicHandler = async (c) => {
 // ─── Public Release Permalink ──────────────────────────
 
 const releasePage: PublicHandler = async (c) => {
-  const cached = await getCachedResponse(c.req.raw);
+  const cached = await getCachedPage(c.req.raw);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -234,7 +239,7 @@ const releasePage: PublicHandler = async (c) => {
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', 'public, s-maxage=31536000, stale-while-revalidate=60');
+  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -243,7 +248,7 @@ const releasePage: PublicHandler = async (c) => {
 // ─── Embeddable Widget ──────────────────────────────────
 
 const embedPage: PublicHandler = async (c) => {
-  const cached = await getCachedResponse(c.req.raw);
+  const cached = await getCachedPage(c.req.raw);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -269,7 +274,7 @@ const embedPage: PublicHandler = async (c) => {
     </EmbedLayout>,
   );
 
-  response.headers.set('Cache-Control', 'public, s-maxage=31536000, stale-while-revalidate=60');
+  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
   return response;
@@ -278,7 +283,7 @@ const embedPage: PublicHandler = async (c) => {
 // ─── Embed JSON API (public, no auth) ───────────────────
 
 const embedJson: PublicHandler = async (c) => {
-  const cached = await getCachedResponse(c.req.raw);
+  const cached = await getCachedPage(c.req.raw);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -293,7 +298,7 @@ const embedJson: PublicHandler = async (c) => {
   const data = buildEmbedJson(changelog, url.origin, changelogUrl);
 
   const response = c.json(data);
-  response.headers.set('Cache-Control', 'public, s-maxage=31536000, stale-while-revalidate=60');
+  response.headers.set('Cache-Control', PUBLIC_PAGE_CACHE_CONTROL);
   response.headers.set('Access-Control-Allow-Origin', '*');
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
 
@@ -303,7 +308,7 @@ const embedJson: PublicHandler = async (c) => {
 // ─── RSS Feed ───────────────────────────────────────────
 
 const feedXml: PublicHandler = async (c) => {
-  const cached = await getCachedResponse(c.req.raw);
+  const cached = await getCachedPage(c.req.raw);
   if (cached) return cached;
 
   const app = c.get('publicApp');
@@ -325,7 +330,7 @@ const feedXml: PublicHandler = async (c) => {
 
   const response = await c.body(xml, 200, {
     'Content-Type': 'application/xml; charset=utf-8',
-    'Cache-Control': 'public, s-maxage=31536000, stale-while-revalidate=60',
+    'Cache-Control': PUBLIC_PAGE_CACHE_CONTROL,
   });
 
   c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));

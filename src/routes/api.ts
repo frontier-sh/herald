@@ -133,7 +133,7 @@ async function purgeAppReleasePages(
   if (versions.length === 0) return;
   const app = await getApp(c.env.DB, appId);
   if (!app) return;
-  await purgeReleasePages(baseUrlFor(c), app, versions);
+  await purgeReleasePages(c.env, baseUrlFor(c), app, versions);
 }
 
 // Apply API key auth to all routes
@@ -155,7 +155,7 @@ api.use('/*', async (c, next) => {
       c.executionCtx.waitUntil(
         (async () => {
           const app = await getApp(c.env.DB, appId);
-          if (app) await purgePublicCache(baseUrl, app);
+          if (app) await purgePublicCache(c.env, baseUrl, app);
         })(),
       );
     }
