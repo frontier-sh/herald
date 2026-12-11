@@ -142,8 +142,8 @@ export async function handleQueue(
         if (app) {
           const versions = await getReleaseVersionsForEntry(env.DB, entryId);
           await Promise.all([
-            purgePublicCache(baseUrl, app),
-            purgeReleasePages(baseUrl, app, versions),
+            purgePublicCache(env, baseUrl, app),
+            purgeReleasePages(env, baseUrl, app, versions),
           ]);
         }
       }

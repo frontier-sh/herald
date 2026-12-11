@@ -43,6 +43,7 @@ import {
 import { listSections, getOrCreateSection } from '../services/sections';
 import { enqueueAISummarization } from '../services/ai';
 import { purgePublicCache, purgeReleasePages } from '../services/cache';
+import { parseItemLimit, PUBLIC_ITEM_LIMIT_SETTING } from '../services/changelog-data';
 import {
   API_IMAGE_TYPES,
   CONTENT_IMAGE_MAX_BYTES,
@@ -133,7 +134,7 @@ async function purgeAppReleasePages(
   if (versions.length === 0) return;
   const app = await getApp(c.env.DB, appId);
   if (!app) return;
-  await purgeReleasePages(baseUrlFor(c), app, versions);
+  await purgeReleasePages(c.env, baseUrlFor(c), app, versions);
 }
 
 // Apply API key auth to all routes
@@ -155,7 +156,7 @@ api.use('/*', async (c, next) => {
       c.executionCtx.waitUntil(
         (async () => {
           const app = await getApp(c.env.DB, appId);
-          if (app) await purgePublicCache(baseUrl, app);
+          if (app) await purgePublicCache(c.env, baseUrl, app);
         })(),
       );
     }
@@ -569,7 +570,9 @@ api.put('/settings', async (c) => {
     // client sending an unknown/global key still gets its valid keys applied.
     for (const [key, value] of Object.entries(body)) {
       if (!PER_APP_SETTING_KEYS.includes(key)) continue;
-      await setAppSetting(c.env.DB, appId, key, value);
+      // Stored as the limit it means, so GET reports what the pages use.
+      const stored = key === PUBLIC_ITEM_LIMIT_SETTING ? String(parseItemLimit(String(value).trim())) : value;
+      await setAppSetting(c.env.DB, appId, key, stored);
     }
 
     // Theme, branding, timezone, grouping and attribution all render on the

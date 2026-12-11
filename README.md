@@ -71,6 +71,27 @@ By default the Worker is served at `https://herald.<your-subdomain>.workers.dev`
 
 Then set the `BASE_URL` var (in the dashboard, or `wrangler secret put`) to your custom origin (e.g. `https://changelog.example.com`) so RSS/canonical links and the AI-summary cache purge use the right host.
 
+### Instant global cache purge (optional)
+
+Herald caches its public pages (changelog, embed, `embed.json`, RSS feed, release permalinks) at the edge. That cache is kept per Cloudflare data centre, so when you publish, Herald can only clear the copy in the data centre that handled the publish. Every other copy expires within a minute (`s-maxage=60`), so a change reaches readers everywhere in about a minute with no setup.
+
+To make changes show up everywhere within seconds, let Herald purge the cache across Cloudflare's whole network. Because purges then reach every data centre, Herald also keeps cached pages for up to a day instead of a minute, so readers in quieter regions get cached pages more often. This only applies to a custom domain, because a `workers.dev` address has no zone to purge.
+
+1. Create an API token under **My Profile > API Tokens > Create Token > Custom token** with the **Zone > Cache Purge > Purge** permission, limited to your custom domain's zone.
+2. Copy the zone's **Zone ID** from its **Overview** page in the dashboard.
+3. Add both values to the Worker as secrets, in the dashboard (**Workers & Pages > herald > Settings > Variables and Secrets**) or with Wrangler:
+
+   ```sh
+   npx wrangler secret put CACHE_PURGE_ZONE_ID
+   npx wrangler secret put CACHE_PURGE_API_TOKEN
+   ```
+
+Purged URLs are built on `BASE_URL`, or on the host the change came in on when `BASE_URL` is unset. If anything publishes through the `workers.dev` address, set `BASE_URL` to your custom origin so the purge names the URLs readers actually load.
+
+Older pages of a changelog (`?before=…`) always keep the one-minute lifetime, since purges name only the first page. Their contents don't shift when something new is published, so they only change when an update on them is edited or removed. Query strings that don't change a page, such as `?utm_source=…`, are left out of the cache key, so tagged links share the plain page's copy and are purged with it.
+
+Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error, and copies it missed can stay up to a day. If you remove the secrets, Herald goes back to one-minute caching and drops the day-long copies the next time each is read.
+
 ## Local development
 
 ```sh
@@ -337,6 +358,8 @@ you want to choose it yourself.
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `BASE_URL` | No | Public origin of the deployment (e.g. `https://changelog.example.com`). Auto-detected from the incoming request if unset. |
+| `CACHE_PURGE_ZONE_ID` | No | Secret. Zone ID of your custom domain. With `CACHE_PURGE_API_TOKEN`, purges public pages from every Cloudflare data centre after a change. See [Instant global cache purge](#instant-global-cache-purge-optional). |
+| `CACHE_PURGE_API_TOKEN` | No | Secret. API token with the **Zone > Cache Purge** permission for that zone. |
 
 GitHub App credentials and the repo access gate are stored in D1 (table `github_app_config`), populated by the in-app setup wizard. There are no GitHub-related env vars to set.
 
@@ -360,6 +383,7 @@ Configurable via the admin panel or the `/api/settings` endpoint:
 | `project_description` | -- | Short description shown on the public page |
 | `auto_publish` | false | Automatically publish entries created via API/webhook |
 | `entry_grouping` | category | How entries are grouped on the public changelog (`category` or `section`) |
+| `public_item_limit` | 100 | Updates (releases plus standalone entries) per page of the public changelog, embed and `embed.json`, from 1 to 500; also how many the RSS feed carries. Older pages are linked from the bottom of each page (`?before=…`), and `embed.json` gives the next page as `nextUrl`. Set under **Customise > Display > Updates per page** |
 | `ai_enabled` | false | Enable AI summarization of raw changelog content |
 | `ai_model` | `@cf/deepseek-ai/deepseek-v4.1-flash-1017` | Cloudflare Workers AI model to use |
 
