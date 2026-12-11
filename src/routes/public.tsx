@@ -8,7 +8,6 @@ import { resolveAppFromSlugSegment } from '../services/app-resolver';
 import { generateRSS } from '../services/rss';
 import {
   getCachedResponse,
-  getCachedPage,
   cacheResponse,
   pageCacheControl,
 } from '../services/cache';
@@ -20,6 +19,7 @@ import { EmbedLayout } from '../views/layouts/embed-layout';
 import { Changelog } from '../views/pages/changelog';
 import { ReleaseDetail } from '../views/pages/release-detail';
 import { resolveThemeId } from '../services/themes';
+import { servePageFromCache } from '../middleware/page-cache';
 
 /** The app a public request addresses, resolved once per request. */
 type PublicEnv = { Bindings: Bindings; Variables: { publicApp: App } };
@@ -129,9 +129,6 @@ pub.get('/embed.js', (c) => {
 // ─── Public Changelog Page ──────────────────────────────
 
 const changelogPage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw, c.env);
-  if (cached) return cached;
-
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
@@ -175,9 +172,6 @@ const changelogPage: PublicHandler = async (c) => {
 // ─── Public Release Permalink ──────────────────────────
 
 const releasePage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw, c.env);
-  if (cached) return cached;
-
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
@@ -242,9 +236,6 @@ const releasePage: PublicHandler = async (c) => {
 // ─── Embeddable Widget ──────────────────────────────────
 
 const embedPage: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw, c.env);
-  if (cached) return cached;
-
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
@@ -277,9 +268,6 @@ const embedPage: PublicHandler = async (c) => {
 // ─── Embed JSON API (public, no auth) ───────────────────
 
 const embedJson: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw, c.env);
-  if (cached) return cached;
-
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
@@ -302,9 +290,6 @@ const embedJson: PublicHandler = async (c) => {
 // ─── RSS Feed ───────────────────────────────────────────
 
 const feedXml: PublicHandler = async (c) => {
-  const cached = await getCachedPage(c.req.raw, c.env);
-  if (cached) return cached;
-
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
@@ -370,15 +355,17 @@ const withSlugApp: MiddlewareHandler<PublicEnv> = async (c, next) => {
 // ─── Routes ─────────────────────────────────────────────
 
 // Default app at the site root — unchanged URLs for every existing install.
-pub.get('/', withDefaultApp, changelogPage);
-pub.get('/releases/:version', withDefaultApp, releasePage);
-pub.get('/embed', withDefaultApp, embedPage);
-pub.get('/embed.json', withDefaultApp, embedJson);
-pub.get('/feed.xml', withDefaultApp, feedXml);
+pub.get('/', servePageFromCache, withDefaultApp, changelogPage);
+pub.get('/releases/:version', servePageFromCache, withDefaultApp, releasePage);
+pub.get('/embed', servePageFromCache, withDefaultApp, embedPage);
+pub.get('/embed.json', servePageFromCache, withDefaultApp, embedJson);
+pub.get('/feed.xml', servePageFromCache, withDefaultApp, feedXml);
 
 // Every other app under its slug. Registered last so the routes above (and the
 // /setup, /auth, /admin, /api mounts in index.ts) always win the match.
 const appPages = new Hono<PublicEnv>();
+// Cache first, so a hit skips the app lookup (see servePageFromCache).
+appPages.use('*', servePageFromCache);
 appPages.use('*', withSlugApp);
 appPages.get('/', changelogPage);
 appPages.get('/releases/:version', releasePage);
