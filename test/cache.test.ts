@@ -23,6 +23,9 @@ import {
   purgePublicCache,
   purgeReleasePages,
   getCachedPage,
+  cachePage,
+  pageCacheKeyUrl,
+  isOlderPage,
   sMaxAge,
   pageCacheControl,
   pageEdgeTtl,
@@ -217,6 +220,49 @@ test('day-long copies are dropped once the purge secrets are removed', async () 
     // ...but without it nothing could clear them, so they go.
     assert.equal(await getCachedPage(new Request(url), {}), undefined);
     assert.deepEqual(cache.deleted, [url]);
+  });
+});
+
+// ─── Page cache keys ────────────────────────────────────
+
+test('a page is cached under its URL without query parameters that do not change it', () => {
+  assert.equal(pageCacheKeyUrl('https://x.test/?utm_source=news&ref=hn'), 'https://x.test/');
+  assert.equal(pageCacheKeyUrl('https://x.test/embed.json#top'), 'https://x.test/embed.json');
+  assert.equal(
+    pageCacheKeyUrl('https://x.test/rivets?utm_source=a&before=20260304120000r12&x=1'),
+    'https://x.test/rivets?before=20260304120000r12',
+  );
+});
+
+test('a tracking-tagged visit shares, and is purged with, the plain page', async () => {
+  await withRuntime(async (cache) => {
+    const plain = 'https://changelog.example.com/';
+    await cachePage(new Request(`${plain}?utm_source=newsletter`), new Response('page', {
+      headers: { 'Cache-Control': pageCacheControl(SECRETS) },
+    }));
+    assert.deepEqual([...cache.store.keys()], [plain]);
+    const hit = await getCachedPage(new Request(`${plain}?ref=twitter`), SECRETS);
+    assert.equal(await hit?.text(), 'page');
+    await purgePublicCache({}, 'https://changelog.example.com', makeApp('default', true));
+    assert.equal(cache.store.size, 0);
+  });
+});
+
+test('older pages keep the one-minute lifetime even when purges are global', () => {
+  const older = 'https://x.test/?before=20260304120000r12';
+  assert.equal(isOlderPage(older), true);
+  assert.equal(isOlderPage('https://x.test/?utm_source=x'), false);
+  assert.equal(pageEdgeTtl(SECRETS, older), PUBLIC_PAGE_EDGE_TTL_SECONDS);
+  assert.equal(pageEdgeTtl(SECRETS, 'https://x.test/'), PURGED_PAGE_EDGE_TTL_SECONDS);
+  assert.equal(pageCacheControl(SECRETS, older), `public, s-maxage=${PUBLIC_PAGE_EDGE_TTL_SECONDS}`);
+});
+
+test('a day-long copy of an older page is dropped, since no purge names it', async () => {
+  await withRuntime(async (cache) => {
+    const older = 'https://changelog.example.com/?before=e9';
+    await cachedWith(cache, older, pageCacheControl(SECRETS));
+    assert.equal(await getCachedPage(new Request(older), SECRETS), undefined);
+    assert.deepEqual(cache.deleted, [older]);
   });
 });
 

@@ -99,6 +99,7 @@ function rows(): ChangelogRows {
       { entry_id: 1, url: '/images/b.webp', alt: 'b', caption: null, width: null, height: null },
       { entry_id: 4, url: '/images/c.webp', alt: 'c', caption: 'c', width: null, height: null },
     ],
+    order: [],
   } as unknown as ChangelogRows;
 }
 
@@ -107,9 +108,9 @@ test('a changelog render reads D1 in one batch, whatever the release count', asy
   await fetchChangelogData(db, 1);
   assert.equal(calls.batch, 1);
   assert.equal(calls.run, 0, 'no queries outside the batch');
-  assert.equal(calls.statements, 5);
-  // Every statement is scoped to the app.
-  for (const args of calls.binds) assert.ok(args.length > 0 && args.every((a) => a === 1));
+  assert.equal(calls.statements, 6);
+  // Every statement is scoped to the app (?1); the rest is the page cursor.
+  for (const args of calls.binds) assert.equal(args[0], 1);
 });
 
 test('a release permalink render reads D1 in one batch', async () => {

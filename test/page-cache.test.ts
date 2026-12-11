@@ -15,15 +15,15 @@ import { pageCacheControl } from '../src/services/cache.ts';
 class FakeCache {
   store = new Map<string, Response>();
   lookups = 0;
-  async match(req: Request) {
+  async match(req: Request | string) {
     this.lookups++;
-    return this.store.get(req.url)?.clone();
+    return this.store.get(typeof req === 'string' ? req : req.url)?.clone();
   }
   async put(req: Request | string, res: Response) {
     this.store.set(typeof req === 'string' ? req : req.url, res);
   }
-  async delete(req: Request) {
-    return this.store.delete(req.url);
+  async delete(req: Request | string) {
+    return this.store.delete(typeof req === 'string' ? req : req.url);
   }
 }
 
@@ -93,5 +93,25 @@ test('non-GET requests never consult the cache', async () => {
     const res = await app.request(URL_, { method: 'POST' }, {});
     assert.equal(await res.text(), 'posted');
     assert.equal(cache.lookups, 0);
+  });
+});
+
+test('a visit with tracking parameters is answered from the plain page', async () => {
+  await withCache(async (cache) => {
+    await cache.put(URL_, new Response('cached', { headers: { 'Cache-Control': pageCacheControl({}) } }));
+    const { app, seen } = makeApp();
+    const res = await app.request(`${URL_}?utm_source=newsletter`, {}, {});
+    assert.equal(await res.text(), 'cached');
+    assert.deepEqual(seen, { resolved: 0, rendered: 0 });
+  });
+});
+
+test('an older page is its own cache entry', async () => {
+  await withCache(async (cache) => {
+    await cache.put(URL_, new Response('first page', { headers: { 'Cache-Control': pageCacheControl({}) } }));
+    const { app, seen } = makeApp();
+    const res = await app.request(`${URL_}?before=e12`, {}, {});
+    assert.equal(await res.text(), 'rendered');
+    assert.deepEqual(seen, { resolved: 1, rendered: 1 });
   });
 });

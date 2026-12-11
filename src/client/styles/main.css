@@ -3268,6 +3268,14 @@ a.timeline-version:hover {
   background-color: var(--cl-accent);
 }
 
+/* Older / latest links under a page of the public changelog. */
+.changelog-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-3);
+}
+
 /* ============================================
    Embed Widget Layout
    ============================================ */

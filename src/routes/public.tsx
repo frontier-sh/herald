@@ -1,7 +1,12 @@
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import type { Bindings } from '../bindings';
-import { fetchChangelogData, fetchReleasePageData } from '../services/changelog-data';
+import {
+  fetchChangelogData,
+  fetchReleasePageData,
+  parseCursor,
+  type PageCursor,
+} from '../services/changelog-data';
 import { buildEmbedJson } from '../services/embed-json';
 import { appBasePath } from '../services/apps';
 import { resolveAppFromSlugSegment } from '../services/app-resolver';
@@ -9,7 +14,9 @@ import { generateRSS } from '../services/rss';
 import {
   getCachedResponse,
   cacheResponse,
+  cachePage,
   pageCacheControl,
+  pageCacheKeyUrl,
 } from '../services/cache';
 import type { App } from '../db/schema';
 
@@ -34,6 +41,22 @@ type PublicHandler = (c: Context<PublicEnv>) => Promise<Response>;
 function requestOrigin(c: Context<PublicEnv>): string {
   const url = new URL(c.req.url);
   return `${url.protocol}//${url.host}`;
+}
+
+/**
+ * The page of updates a request asks for: the first (no `?before=`), the one
+ * after a cursor, or `undefined` when `?before=` isn't a cursor (a 404, so
+ * junk values never fill the cache).
+ */
+function requestedPage(c: Context<PublicEnv>): PageCursor | null | undefined {
+  const before = c.req.query('before');
+  if (before === undefined) return null;
+  return parseCursor(before) ?? undefined;
+}
+
+/** `path` with `?before=` set to `cursor`. */
+function pageHref(path: string, cursor: string): string {
+  return `${path}?before=${encodeURIComponent(cursor)}`;
 }
 
 const pub = new Hono<PublicEnv>();
@@ -131,9 +154,12 @@ pub.get('/embed.js', (c) => {
 const changelogPage: PublicHandler = async (c) => {
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
+  const cursor = requestedPage(c);
+  if (cursor === undefined) return c.notFound();
 
-  const { projectName, projectDescription, releases, standaloneEntries, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution } =
-    await fetchChangelogData(c.env.DB, app.id);
+  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution } =
+    await fetchChangelogData(c.env.DB, app.id, cursor);
+  const home = basePath || '/';
 
   const response = await c.html(
     <PublicLayout
@@ -146,7 +172,7 @@ const changelogPage: PublicHandler = async (c) => {
       theme={theme}
       primaryColor={primaryColor}
       hideAttribution={hideAttribution}
-      canonicalUrl={`${requestOrigin(c)}${basePath || '/'}`}
+      canonicalUrl={pageCacheKeyUrl(`${requestOrigin(c)}${home}${new URL(c.req.url).search}`)}
     >
       <Changelog
         projectName={projectName}
@@ -159,12 +185,14 @@ const changelogPage: PublicHandler = async (c) => {
         dateGrouping={dateGrouping}
         showTitle={showTitle}
         showDescription={showDescription}
+        olderHref={nextCursor ? pageHref(home, nextCursor) : null}
+        newestHref={cursor ? home : null}
       />
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', pageCacheControl(c.env));
-  c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
+  response.headers.set('Cache-Control', pageCacheControl(c.env, c.req.url));
+  c.executionCtx.waitUntil(cachePage(c.req.raw, response));
 
   return response;
 };
@@ -227,8 +255,8 @@ const releasePage: PublicHandler = async (c) => {
     </PublicLayout>,
   );
 
-  response.headers.set('Cache-Control', pageCacheControl(c.env));
-  c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
+  response.headers.set('Cache-Control', pageCacheControl(c.env, c.req.url));
+  c.executionCtx.waitUntil(cachePage(c.req.raw, response));
 
   return response;
 };
@@ -239,8 +267,12 @@ const embedPage: PublicHandler = async (c) => {
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
-  const { projectName, projectDescription, releases, standaloneEntries, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription } =
-    await fetchChangelogData(c.env.DB, app.id);
+  const cursor = requestedPage(c);
+  if (cursor === undefined) return c.notFound();
+
+  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription } =
+    await fetchChangelogData(c.env.DB, app.id, cursor);
+  const embedPath = `${basePath}/embed`;
 
   const response = await c.html(
     <EmbedLayout faviconUrl={faviconUrl} theme={theme} primaryColor={primaryColor} basePath={basePath}>
@@ -255,12 +287,14 @@ const embedPage: PublicHandler = async (c) => {
         dateGrouping={dateGrouping}
         showTitle={showTitle}
         showDescription={showDescription}
+        olderHref={nextCursor ? pageHref(embedPath, nextCursor) : null}
+        newestHref={cursor ? embedPath : null}
       />
     </EmbedLayout>,
   );
 
-  response.headers.set('Cache-Control', pageCacheControl(c.env));
-  c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
+  response.headers.set('Cache-Control', pageCacheControl(c.env, c.req.url));
+  c.executionCtx.waitUntil(cachePage(c.req.raw, response));
 
   return response;
 };
@@ -271,27 +305,34 @@ const embedJson: PublicHandler = async (c) => {
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
 
-  const changelog = await fetchChangelogData(c.env.DB, app.id);
+  const cursor = requestedPage(c);
+  if (cursor === undefined) return c.json({ error: 'Invalid page cursor' }, 404);
+
+  const changelog = await fetchChangelogData(c.env.DB, app.id, cursor);
 
   const url = new URL(c.req.url);
   const changelogUrl = `${url.protocol}//${url.host}${basePath}`;
+  const nextUrl = changelog.nextCursor ? pageHref(`${changelogUrl}/embed.json`, changelog.nextCursor) : null;
   // Media URLs are made absolute on the request origin (images are served at
   // the site root), so other sites embedding the JSON can load them.
-  const data = buildEmbedJson(changelog, url.origin, changelogUrl);
+  const data = buildEmbedJson(changelog, url.origin, changelogUrl, nextUrl);
 
   const response = c.json(data);
-  response.headers.set('Cache-Control', pageCacheControl(c.env));
+  response.headers.set('Cache-Control', pageCacheControl(c.env, c.req.url));
   response.headers.set('Access-Control-Allow-Origin', '*');
-  c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
+  c.executionCtx.waitUntil(cachePage(c.req.raw, response));
 
   return response;
 };
 
 // ─── RSS Feed ───────────────────────────────────────────
 
+// The newest page of updates, as feeds conventionally carry; readers keep
+// their own history.
 const feedXml: PublicHandler = async (c) => {
   const app = c.get('publicApp');
   const basePath = appBasePath(app);
+  if (c.req.query('before') !== undefined) return c.notFound();
 
   const { projectName, projectDescription, releases, standaloneEntries, entryGrouping } =
     await fetchChangelogData(c.env.DB, app.id);
@@ -309,10 +350,10 @@ const feedXml: PublicHandler = async (c) => {
 
   const response = await c.body(xml, 200, {
     'Content-Type': 'application/xml; charset=utf-8',
-    'Cache-Control': pageCacheControl(c.env),
+    'Cache-Control': pageCacheControl(c.env, c.req.url),
   });
 
-  c.executionCtx.waitUntil(cacheResponse(c.req.raw, response));
+  c.executionCtx.waitUntil(cachePage(c.req.raw, response));
 
   return response;
 };

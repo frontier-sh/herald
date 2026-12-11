@@ -1,9 +1,10 @@
 /**
- * Tests for the public item limit: how many updates (releases plus standalone
- * entries, newest first) the changelog, embed, embed.json and feed show.
+ * Tests for paging the public changelog: how many updates (releases plus
+ * standalone entries, newest first) a page of the changelog, embed, embed.json
+ * and feed shows, and how `?before=` cursors walk the rest.
  *
  * The pick happens in SQL, so these run the real queries against SQLite with
- * every migration applied (test/support/sqlite-d1.ts).
+ * every migration applied (createD1 in test/support/worker-env.ts).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,22 +14,27 @@ import {
   PUBLIC_ITEM_LIMIT_SETTING,
   fetchChangelogData,
   fetchReleasePageData,
+  formatCursor,
+  parseCursor,
   parseItemLimit,
+  type PageCursor,
 } from '../src/services/changelog-data.ts';
 import { effectiveEntryDate, effectiveReleaseDate, parseStoredDate } from '../src/services/datetime.ts';
-import { sqliteD1 } from './support/sqlite-d1.ts';
+import { createD1 } from './support/worker-env.ts';
 
-type Sql = ReturnType<typeof sqliteD1>['sql'];
+type Sql = ReturnType<typeof createD1>['sqlite'];
 
 function setup() {
-  const { db, sql } = sqliteD1();
+  const d1 = createD1();
+  const db = d1 as unknown as D1Database;
+  const sql = d1.sqlite;
   sql.exec("INSERT INTO apps (id, slug, name, is_default) VALUES (2, 'other', 'Other', 0)");
   return { db, sql };
 }
 
 let nextId = 1000;
-function addEntry(sql: Sql, o: { app?: number; status?: string; created?: string; date?: string | null } = {}): number {
-  const id = nextId++;
+function addEntry(sql: Sql, o: { id?: number; app?: number; status?: string; created?: string; date?: string | null } = {}): number {
+  const id = o.id ?? nextId++;
   sql
     .prepare(
       `INSERT INTO entries (id, app_id, title, content, status, created_at, published_at, entry_date)
@@ -40,9 +46,9 @@ function addEntry(sql: Sql, o: { app?: number; status?: string; created?: string
 
 function addRelease(
   sql: Sql,
-  o: { app?: number; status?: string; created?: string; date?: string | null; entries?: number[] } = {},
+  o: { id?: number; app?: number; status?: string; created?: string; date?: string | null; entries?: number[] } = {},
 ): number {
-  const id = nextId++;
+  const id = o.id ?? nextId++;
   sql
     .prepare(
       `INSERT INTO releases (id, app_id, version, status, created_at, published_at, release_date)
@@ -205,18 +211,14 @@ test('a release beyond the limit is still served at its own link', async () => {
   assert.deepEqual(release?.entries.map((e) => e.id), [oldEntry]);
 });
 
-test('the SQL pick matches a straightforward sort of every update, across mixed date formats', async () => {
-  // Many dates, many shapes, some ties and some unreadable: SQL must pick what
-  // sorting every update by its displayed date (whole seconds, as datetime()
-  // keeps), then by id, would.
-  const { db, sql } = setup();
-  let seed = 7;
+/** A seeded, varied history: mixed date formats, ties, unreadable dates, drafts, shared entries. */
+function seedRandomHistory(sql: Sql, seed = 7) {
   const rnd = (n: number) => {
     // mulberry32: small, seeded, and even in its low bits.
     seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return (((t ^ (t >>> 14)) >>> 0) % n);
+    return ((t ^ (t >>> 14)) >>> 0) % n;
   };
   const date = () => {
     const h = String(rnd(24)).padStart(2, '0');
@@ -238,28 +240,158 @@ test('the SQL pick matches a straightforward sort of every update, across mixed 
     const linked = Array.from({ length: rnd(5) }, () => entryIds[rnd(entryIds.length)]);
     addRelease(sql, { created: created(), date: date(), status: rnd(4) ? 'published' : 'draft', entries: [...new Set(linked)] });
   }
+}
 
+/**
+ * Every update of app 1 in public order, worked out the plain way: all of
+ * them, sorted by displayed date (whole seconds, as datetime() keeps;
+ * unreadable last), then higher id, then releases before entries.
+ */
+async function publicOrder(db: D1Database, sql: Sql): Promise<string[]> {
   setLimit(sql, String(MAX_PUBLIC_ITEM_LIMIT));
   const everything = (await shown(db)).data;
+  assert.equal(everything.nextCursor, null, 'the test history fits on one maximum page');
   const time = (d: string) => {
     const t = parseStoredDate(d).getTime();
     return Number.isNaN(t) ? -Infinity : Math.floor(t / 1000);
   };
-  const ordered = [
-    ...everything.releases.map((r) => ({ key: `r${r.id}`, id: r.id, t: time(effectiveReleaseDate(r)) })),
-    ...everything.standaloneEntries.map((e) => ({ key: `e${e.id}`, id: e.id, t: time(effectiveEntryDate(e)) })),
-  ].sort((a, b) => (b.t === a.t ? b.id - a.id : b.t - a.t));
+  return [
+    ...everything.releases.map((r) => ({ key: `r${r.id}`, id: r.id, kind: 1, t: time(effectiveReleaseDate(r)) })),
+    ...everything.standaloneEntries.map((e) => ({ key: `e${e.id}`, id: e.id, kind: 0, t: time(effectiveEntryDate(e)) })),
+  ]
+    .sort((a, b) => (b.t !== a.t ? b.t - a.t : b.id !== a.id ? b.id - a.id : b.kind - a.kind))
+    .map((x) => x.key);
+}
+
+/** The updates on one page, as `r<id>` / `e<id>` keys in no particular order. */
+const keysOf = (page: { releases: { id: number }[]; standaloneEntries: { id: number }[] }) => [
+  ...page.releases.map((r) => `r${r.id}`),
+  ...page.standaloneEntries.map((e) => `e${e.id}`),
+];
+
+test('the first page matches a straightforward sort of every update, across mixed date formats', async () => {
+  const { db, sql } = setup();
+  seedRandomHistory(sql);
+  const ordered = await publicOrder(db, sql);
 
   // Enough of every kind for the comparison to mean something.
-  assert.ok(everything.releases.length >= 20, `${everything.releases.length} releases`);
-  assert.ok(everything.standaloneEntries.length >= 40, `${everything.standaloneEntries.length} entries`);
-  assert.ok(ordered.some((x) => x.t === -Infinity), 'some unreadable dates');
+  assert.ok(ordered.filter((k) => k.startsWith('r')).length >= 20, 'releases');
+  assert.ok(ordered.filter((k) => k.startsWith('e')).length >= 40, 'entries');
+  const undated = (await shown(db)).data.standaloneEntries.filter((e) => Number.isNaN(parseStoredDate(effectiveEntryDate(e)).getTime()));
+  assert.ok(undated.length > 0, 'some unreadable dates');
 
   for (const limit of [1, 2, 5, 13, 30, 60, 100]) {
     setLimit(sql, String(limit));
-    const { releases, entries } = await shown(db);
-    const got = [...releases.map((id) => `r${id}`), ...entries.map((id) => `e${id}`)].sort();
-    const want = ordered.slice(0, limit).map((x) => x.key).sort();
-    assert.deepEqual(got, want, `limit ${limit}`);
+    const got = keysOf((await shown(db)).data).sort();
+    assert.deepEqual(got, ordered.slice(0, limit).sort(), `limit ${limit}`);
+  }
+});
+
+// ─── Pages ──────────────────────────────────────────────
+
+test('a cursor survives the round trip through a page URL, and junk is refused', () => {
+  const cursors: PageCursor[] = [
+    { shownAt: '2026-03-04 12:00:00', kind: 'release', id: 123 },
+    { shownAt: '1999-12-31 23:59:59', kind: 'entry', id: 1 },
+    { shownAt: '', kind: 'entry', id: 98765 },
+  ];
+  for (const cursor of cursors) assert.deepEqual(parseCursor(formatCursor(cursor)), cursor);
+  assert.equal(formatCursor(cursors[0]), '20260304120000r123');
+  assert.equal(formatCursor(cursors[2]), 'e98765');
+  for (const junk of ['', 'r', 'x1', 'r0', 'r01', '2026r1', '20260304120000x1', '20260304120000r1;', ' r1', 'r1234567890123456', null, undefined]) {
+    assert.equal(parseCursor(junk), null, JSON.stringify(junk));
+  }
+});
+
+/** Follow `nextCursor` from the first page to the last, collecting every page. */
+async function walk(db: D1Database) {
+  const pages: string[][] = [];
+  let cursor: PageCursor | null = null;
+  for (let guard = 0; guard < 1000; guard++) {
+    const page = await fetchChangelogData(db, 1, cursor);
+    pages.push(keysOf(page));
+    if (!page.nextCursor) return pages;
+    cursor = parseCursor(page.nextCursor);
+    assert.ok(cursor, `cursor ${page.nextCursor} parses`);
+  }
+  throw new Error('pages never ended');
+}
+
+test('following the pages visits every update exactly once, in order', async () => {
+  const { db, sql } = setup();
+  seedRandomHistory(sql);
+  const ordered = await publicOrder(db, sql);
+
+  for (const size of [1, 3, 7, 25, ordered.length - 1, ordered.length]) {
+    setLimit(sql, String(size));
+    const pages = await walk(db);
+    assert.equal(pages.length, Math.ceil(ordered.length / size), `size ${size}: page count`);
+    pages.forEach((page, i) => {
+      assert.deepEqual(page.sort(), ordered.slice(i * size, (i + 1) * size).sort(), `size ${size}: page ${i + 1}`);
+    });
+  }
+});
+
+test('pages work through a release-heavy history, where most entries sit in releases', async () => {
+  const { db, sql } = setup();
+  const loose: number[] = [];
+  for (let d = 1; d <= 28; d++) {
+    addRelease(sql, { date: day(d), entries: [addEntry(sql), addEntry(sql), addEntry(sql)] });
+    if (d % 9 === 0) loose.push(addEntry(sql, { date: `2026-03-${String(d).padStart(2, '0')} 06:00:00` }));
+  }
+  const ordered = await publicOrder(db, sql);
+  assert.equal(ordered.length, 28 + loose.length);
+  setLimit(sql, '4');
+  const pages = await walk(db);
+  assert.equal(pages.length, Math.ceil(ordered.length / 4));
+  pages.forEach((page, i) => assert.deepEqual(page.sort(), ordered.slice(i * 4, (i + 1) * 4).sort(), `page ${i + 1}`));
+});
+
+test('an older page keeps its updates when something new is published', async () => {
+  const { db, sql } = setup();
+  for (let d = 1; d <= 9; d++) addEntry(sql, { date: day(d) });
+  setLimit(sql, '3');
+  const first = await fetchChangelogData(db, 1);
+  const cursor = parseCursor(first.nextCursor)!;
+  const before = keysOf(await fetchChangelogData(db, 1, cursor)).sort();
+
+  addEntry(sql, { date: day(20) });
+  addRelease(sql, { date: day(21) });
+  assert.deepEqual(keysOf(await fetchChangelogData(db, 1, cursor)).sort(), before);
+  // The first page moved on, and its own next page now starts elsewhere.
+  assert.notEqual((await fetchChangelogData(db, 1)).nextCursor, first.nextCursor);
+});
+
+test('the last page has no next page, and a cursor past the end is an empty page', async () => {
+  const { db, sql } = setup();
+  const a = addEntry(sql, { date: day(1) });
+  addEntry(sql, { date: day(2) });
+  setLimit(sql, '2');
+  const only = await fetchChangelogData(db, 1);
+  assert.equal(only.nextCursor, null);
+  const past = await fetchChangelogData(db, 1, { shownAt: '2026-03-01 12:00:00', kind: 'entry', id: a });
+  assert.deepEqual(keysOf(past), []);
+  assert.equal(past.nextCursor, null);
+});
+
+test('releases and entries sharing an id and a date, and undated updates, page in a fixed order', async () => {
+  // Releases and entries live in separate tables, so ids can coincide. Order:
+  // date, then id, then the release before the entry.
+  const { db, sql } = setup();
+  for (const id of [5, 6, 7]) {
+    addRelease(sql, { id, date: day(3) });
+    addEntry(sql, { id, date: day(3) });
+  }
+  for (const id of [8, 9, 10]) {
+    addRelease(sql, { id, date: 'soon' });
+    addEntry(sql, { id, date: 'later' });
+  }
+  const want = ['r7', 'e7', 'r6', 'e6', 'r5', 'e5', 'r10', 'e10', 'r9', 'e9', 'r8', 'e8'];
+  assert.deepEqual(await publicOrder(db, sql), want);
+  for (const size of [1, 2, 5]) {
+    setLimit(sql, String(size));
+    const pages = await walk(db);
+    pages.forEach((page, i) => assert.deepEqual(page.sort(), want.slice(i * size, (i + 1) * size).sort(), `size ${size}: page ${i + 1}`));
+    assert.equal(pages.length, Math.ceil(want.length / size));
   }
 });

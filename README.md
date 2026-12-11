@@ -88,6 +88,8 @@ To make changes show up everywhere within seconds, let Herald purge the cache ac
 
 Purged URLs are built on `BASE_URL`, or on the host the change came in on when `BASE_URL` is unset. If anything publishes through the `workers.dev` address, set `BASE_URL` to your custom origin so the purge names the URLs readers actually load.
 
+Older pages of a changelog (`?before=…`) always keep the one-minute lifetime, since purges name only the first page. Their contents don't shift when something new is published, so they only change when an update on them is edited or removed. Query strings that don't change a page, such as `?utm_source=…`, are left out of the cache key, so tagged links share the plain page's copy and are purged with it.
+
 Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error, and copies it missed can stay up to a day. If you remove the secrets, Herald goes back to one-minute caching and drops the day-long copies the next time each is read.
 
 ## Local development
@@ -381,7 +383,7 @@ Configurable via the admin panel or the `/api/settings` endpoint:
 | `project_description` | -- | Short description shown on the public page |
 | `auto_publish` | false | Automatically publish entries created via API/webhook |
 | `entry_grouping` | category | How entries are grouped on the public changelog (`category` or `section`) |
-| `public_item_limit` | 100 | How many of the newest updates (releases plus standalone entries) the changelog, embed, `embed.json` and RSS feed show, from 1 to 500. Set under **Customise > Display > Updates shown**. Older releases stay at their `/releases/<version>` links |
+| `public_item_limit` | 100 | Updates (releases plus standalone entries) per page of the public changelog, embed and `embed.json`, from 1 to 500; also how many the RSS feed carries. Older pages are linked from the bottom of each page (`?before=…`), and `embed.json` gives the next page as `nextUrl`. Set under **Customise > Display > Updates per page** |
 | `ai_enabled` | false | Enable AI summarization of raw changelog content |
 | `ai_model` | `@cf/deepseek-ai/deepseek-v4.1-flash-1017` | Cloudflare Workers AI model to use |
 

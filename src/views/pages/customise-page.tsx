@@ -98,7 +98,7 @@ export const CustomisePage: FC<CustomisePageProps> = ({
         {/* Display Section */}
         <SettingsSection
           title="Display"
-          description="Control how entries are grouped on your public changelog, and how many are shown."
+          description="Control how entries are grouped on your public changelog, and how many show per page."
         >
           <form method="post" action="/admin/settings/display">
             <div class="form-group">
@@ -159,11 +159,11 @@ export const CustomisePage: FC<CustomisePageProps> = ({
             </div>
 
             <div class="form-group">
-              <label class="form-label" for="public_item_limit">Updates shown</label>
+              <label class="form-label" for="public_item_limit">Updates per page</label>
               <p class="form-hint">
-                How many of the newest releases and standalone entries your changelog, embed, JSON
-                feed and RSS feed show (default {DEFAULT_PUBLIC_ITEM_LIMIT}, up to {MAX_PUBLIC_ITEM_LIMIT}).
-                Older releases stay at their own links.
+                How many releases and standalone entries each page of your changelog, embed and JSON
+                feed shows before linking to older ones, and how many the RSS feed carries (default{' '}
+                {DEFAULT_PUBLIC_ITEM_LIMIT}, up to {MAX_PUBLIC_ITEM_LIMIT}).
               </p>
               <input
                 type="number"

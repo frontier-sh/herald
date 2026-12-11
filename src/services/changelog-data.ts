@@ -51,68 +51,132 @@ const ITEM_LIMIT_SQL = `COALESCE(
      AND value GLOB '[0-9]*' AND value NOT GLOB '*[^0-9]*'),
   ${DEFAULT_PUBLIC_ITEM_LIMIT})`;
 
-// The newest `limit` updates — published releases and standalone entries
-// together — by the date the page shows: release_date / entry_date, else
-// published_at, else created_at. Dates are stored in mixed formats (some with a
-// UTC offset), so they are compared through datetime(), which normalises to UTC
-// the way parseStoredDate() does; a date it can't read is NULL and sorts last.
-// Ties go to the higher id.
+// ─── Pages of updates ───────────────────────────────────
 //
-// Every walk below runs over an index from migration 0014 (the expressions
-// match it exactly), so a render reads roughly as many rows as it shows however
-// long the history is:
-// - release_candidates: the newest `limit` releases.
-// - entry_candidates: the newest `limit` standalone entries, no older than the
-//   oldest of those releases when there are `limit` of them. Without that
-//   bound an app whose entries nearly all sit in releases (the common case for
+// Public pages list updates — published releases and standalone entries
+// together — newest first by the date the page shows: release_date /
+// entry_date, else published_at, else created_at. Dates are stored in mixed
+// formats (some with a UTC offset), so they are compared through datetime(),
+// which normalises to UTC the way parseStoredDate() does. A date it can't read
+// is NULL and sorts after every dated update. Equal dates go to the higher id,
+// then releases before entries.
+//
+// Pages are keyset-paginated: a page is the `limit` updates that come after a
+// cursor, the last update of the page before. That keeps every page one
+// bounded read however deep it is, and keeps a page's contents put when new
+// updates are published, so older pages can sit in the cache without a purge.
+
+/** Where a page starts: just after this update in the public order. */
+export interface PageCursor {
+  /** The update's datetime() value ('YYYY-MM-DD HH:MM:SS'), or '' when unreadable. */
+  shownAt: string;
+  kind: 'release' | 'entry';
+  id: number;
+}
+
+// Bound as ?2..?4. The first page uses a cursor after everything: '~' sorts
+// after any datetime() value.
+const FIRST_PAGE: PageCursor = { shownAt: '~', kind: 'entry', id: 0 };
+
+/**
+ * A cursor as it appears in a page URL (`?before=`): the date as 14 digits
+ * (empty when unreadable), `r` or `e`, and the id — e.g. `20260304120000r123`.
+ */
+export function formatCursor(cursor: PageCursor): string {
+  return `${cursor.shownAt.replace(/\D/g, '')}${cursor.kind === 'release' ? 'r' : 'e'}${cursor.id}`;
+}
+
+/** The cursor a `?before=` value names, or null when it isn't one. */
+export function parseCursor(raw: string | null | undefined): PageCursor | null {
+  const m = /^(?:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2}))?([re])([1-9]\d{0,14})$/.exec(raw ?? '');
+  if (!m) return null;
+  const [, y, mo, d, h, mi, sec, kind, id] = m;
+  return {
+    shownAt: y ? `${y}-${mo}-${d} ${h}:${mi}:${sec}` : '',
+    kind: kind === 'r' ? 'release' : 'entry',
+    id: Number(id),
+  };
+}
+
+// Each walk below runs over an index from migration 0014 (the expressions
+// match it exactly), bounded above by the cursor, so a page reads roughly as
+// many rows as it shows:
+// - release_candidates / undated_releases: the next `limit + 1` releases.
+// - entry_candidates: the next `limit + 1` standalone entries, no older than
+//   the oldest of those releases when there are that many. Without that bound
+//   an app whose entries nearly all sit in releases (the common case for
 //   GitHub-driven changelogs) would walk its whole history looking for
-//   standalone ones that could never make the cut.
-// - undated_entries: standalone entries with an unreadable date, which can only
-//   make the cut when there is no bound.
+//   standalone ones that could never make the page.
+// - undated_entries: standalone entries with an unreadable date, which can
+//   only make the page when there is no such bound.
+// page_plus is the page and the update after it (whether there's a next
+// page); picked is the page itself.
 //
 // A standalone entry is a published entry in no published release of the app,
 // matching how the page has always split them. CROSS JOIN keeps SQLite driving
 // that check from release_entries(entry_id) rather than scanning every release
 // per entry.
+const RELEASE_SHOWN_AT = 'datetime(COALESCE(release_date, published_at, created_at))';
 const ENTRY_SHOWN_AT = 'datetime(COALESCE(e.entry_date, e.published_at, e.created_at))';
 const STANDALONE = `e.app_id = ?1 AND e.status = 'published'
       AND NOT EXISTS (
         SELECT 1 FROM release_entries re CROSS JOIN releases r ON r.id = re.release_id
         WHERE re.entry_id = e.id AND r.app_id = ?1 AND r.status = 'published')`;
+const PAGE_SIZE_PLUS_ONE = `(${ITEM_LIMIT_SQL} + 1)`;
+// After the cursor (?2 date, ?3 kind, ?4 id) in the public order, for an
+// update of the given kind whose date is at most the cursor's.
+const AFTER_CURSOR = (shownAt: string, id: string, kind: string) =>
+  `(${shownAt} < ?2 OR ${id} < ?4 OR (${id} = ?4 AND '${kind}' < ?3))`;
+const ORDER = `COALESCE(shown_at, '') DESC, id DESC, kind DESC`;
 const PICKED = `
   release_candidates AS (
-    SELECT id, datetime(COALESCE(release_date, published_at, created_at)) AS shown_at
+    SELECT id, ${RELEASE_SHOWN_AT} AS shown_at
     FROM releases
     WHERE app_id = ?1 AND status = 'published'
+      AND ${RELEASE_SHOWN_AT} <= ?2
+      AND ${AFTER_CURSOR(RELEASE_SHOWN_AT, 'id', 'release')}
     ORDER BY shown_at DESC, id DESC
-    LIMIT ${ITEM_LIMIT_SQL}),
+    LIMIT ${PAGE_SIZE_PLUS_ONE}),
+  undated_releases AS (
+    SELECT id, NULL AS shown_at
+    FROM releases
+    WHERE app_id = ?1 AND status = 'published' AND ${RELEASE_SHOWN_AT} IS NULL
+      AND ${AFTER_CURSOR("''", 'id', 'release')}
+    ORDER BY id DESC
+    LIMIT ${PAGE_SIZE_PLUS_ONE}),
   entry_cutoff AS (
-    SELECT CASE WHEN COUNT(*) >= ${ITEM_LIMIT_SQL} AND COUNT(shown_at) = COUNT(*)
-                THEN MIN(shown_at) END AS shown_at
+    SELECT CASE WHEN COUNT(*) >= ${PAGE_SIZE_PLUS_ONE} THEN MIN(shown_at) END AS shown_at
     FROM release_candidates),
   entry_candidates AS (
     SELECT e.id, ${ENTRY_SHOWN_AT} AS shown_at
     FROM entries e
     WHERE ${ENTRY_SHOWN_AT} >= COALESCE((SELECT shown_at FROM entry_cutoff), '')
+      AND ${ENTRY_SHOWN_AT} <= ?2
+      AND ${AFTER_CURSOR(ENTRY_SHOWN_AT, 'e.id', 'entry')}
       AND ${STANDALONE}
     ORDER BY shown_at DESC, e.id DESC
-    LIMIT ${ITEM_LIMIT_SQL}),
+    LIMIT ${PAGE_SIZE_PLUS_ONE}),
   undated_entries AS (
     SELECT e.id, NULL AS shown_at
     FROM entries e
     WHERE ${ENTRY_SHOWN_AT} IS NULL AND (SELECT shown_at FROM entry_cutoff) IS NULL
+      AND ${AFTER_CURSOR("''", 'e.id', 'entry')}
       AND ${STANDALONE}
     ORDER BY e.id DESC
-    LIMIT ${ITEM_LIMIT_SQL}),
-  picked AS MATERIALIZED (
-    SELECT kind, id FROM (
+    LIMIT ${PAGE_SIZE_PLUS_ONE}),
+  page_plus AS MATERIALIZED (
+    SELECT kind, id, shown_at FROM (
       SELECT 'release' AS kind, id, shown_at FROM release_candidates
+      UNION ALL
+      SELECT 'release' AS kind, id, shown_at FROM undated_releases
       UNION ALL
       SELECT 'entry' AS kind, id, shown_at FROM entry_candidates
       UNION ALL
       SELECT 'entry' AS kind, id, shown_at FROM undated_entries)
-    ORDER BY shown_at DESC, id DESC
-    LIMIT ${ITEM_LIMIT_SQL}),
+    ORDER BY ${ORDER}
+    LIMIT ${PAGE_SIZE_PLUS_ONE}),
+  picked AS (
+    SELECT kind, id, shown_at FROM page_plus ORDER BY ${ORDER} LIMIT ${ITEM_LIMIT_SQL}),
   picked_releases AS (SELECT id FROM picked WHERE kind = 'release'),
   picked_standalone AS (SELECT id FROM picked WHERE kind = 'entry')`;
 
@@ -127,6 +191,8 @@ export interface ChangelogRows {
   standaloneEntries: EntryRow[];
   /** Media of every entry above, by entry and in display order. */
   media: MediaRow[];
+  /** The page in public order, plus the first update of the next page if any. */
+  order: { kind: 'release' | 'entry'; id: number; shown_at: string | null }[];
 }
 
 /**
@@ -134,10 +200,17 @@ export interface ChangelogRows {
  *
  * A cache miss in a data centre far from the database pays the full round-trip
  * time for every sequential query, so this is a single batch rather than one
- * query per release. Only the app's newest updates (its item limit) are read.
+ * query per release. Only one page of updates (the app's item limit) is read:
+ * the first, or the one after `cursor`.
  */
-export async function readChangelogRows(db: D1Database, appId: number): Promise<ChangelogRows> {
-  const [settings, releases, releaseEntries, standaloneEntries, media] = await db.batch<any>([
+export async function readChangelogRows(
+  db: D1Database,
+  appId: number,
+  cursor: PageCursor | null = null,
+): Promise<ChangelogRows> {
+  const { shownAt, kind, id } = cursor ?? FIRST_PAGE;
+  const binds = [appId, shownAt, kind, id] as const;
+  const [settings, releases, releaseEntries, standaloneEntries, media, order] = await db.batch<any>([
     db.prepare('SELECT key, value FROM app_settings WHERE app_id = ?1').bind(appId),
     db
       .prepare(
@@ -145,7 +218,7 @@ export async function readChangelogRows(db: D1Database, appId: number): Promise<
          SELECT * FROM releases WHERE id IN (SELECT id FROM picked_releases)
          ORDER BY created_at DESC, id DESC`,
       )
-      .bind(appId),
+      .bind(...binds),
     // Same rows and order as getRelease, for every picked release at once.
     // CROSS JOIN fixes the join order: left to choose, SQLite walks every entry
     // of the app and probes each picked release for it, which at 10k entries
@@ -161,7 +234,7 @@ export async function readChangelogRows(db: D1Database, appId: number): Promise<
          WHERE e.app_id = ?1
          ORDER BY re.release_id, re.sort_order ASC`,
       )
-      .bind(appId),
+      .bind(...binds),
     db
       .prepare(
         `WITH ${PICKED}
@@ -171,7 +244,7 @@ export async function readChangelogRows(db: D1Database, appId: number): Promise<
          WHERE e.id IN (SELECT id FROM picked_standalone)
          ORDER BY e.created_at DESC, e.id DESC`,
       )
-      .bind(appId),
+      .bind(...binds),
     // Media for both sets of entries above.
     db
       .prepare(
@@ -185,7 +258,10 @@ export async function readChangelogRows(db: D1Database, appId: number): Promise<
          FROM shown CROSS JOIN entry_media m ON m.entry_id = shown.id
          ORDER BY m.entry_id, m.position`,
       )
-      .bind(appId),
+      .bind(...binds),
+    db
+      .prepare(`WITH ${PICKED} SELECT kind, id, shown_at FROM page_plus ORDER BY ${ORDER}`)
+      .bind(...binds),
   ]);
   return {
     settings: settings.results,
@@ -193,6 +269,7 @@ export async function readChangelogRows(db: D1Database, appId: number): Promise<
     releaseEntries: releaseEntries.results,
     standaloneEntries: standaloneEntries.results,
     media: media.results,
+    order: order.results,
   };
 }
 
@@ -241,6 +318,12 @@ export function assembleChangelog(rows: ChangelogRows) {
 
   const standaloneEntries: EntryWithSection[] = rows.standaloneEntries.map(withMedia);
 
+  // The batch read one update past the page; if it's there, the next page
+  // starts after this page's last update.
+  const pageSize = parseItemLimit(settings[PUBLIC_ITEM_LIMIT_SETTING]);
+  const last = rows.order.length > pageSize ? rows.order[pageSize - 1] : null;
+  const nextCursor = last ? formatCursor({ shownAt: last.shown_at ?? '', kind: last.kind, id: last.id }) : null;
+
   const logoKey = settings['logo_image_key'] || '';
   const faviconKey = settings['favicon_image_key'] || '';
   const logoUrl = logoKey ? `/images/${logoKey}` : null;
@@ -255,11 +338,12 @@ export function assembleChangelog(rows: ChangelogRows) {
   const showDescription = settings['show_description'] !== 'false';
   const hideAttribution = settings['hide_attribution'] === 'true';
 
-  return { projectName, projectDescription, releases, standaloneEntries, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
+  return { projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
 }
 
-export async function fetchChangelogData(db: D1Database, appId: number) {
-  return assembleChangelog(await readChangelogRows(db, appId));
+/** One page of an app's public changelog: the first, or the one after `cursor`. */
+export async function fetchChangelogData(db: D1Database, appId: number, cursor: PageCursor | null = null) {
+  return assembleChangelog(await readChangelogRows(db, appId, cursor));
 }
 
 /**

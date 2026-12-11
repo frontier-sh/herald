@@ -29,17 +29,50 @@ export const PUBLIC_PAGE_EDGE_TTL_SECONDS = 60;
  */
 export const PURGED_PAGE_EDGE_TTL_SECONDS = 86_400;
 
+// ─── Page cache keys and lifetimes ──────────────────────
+
+/** Query parameters that change what a public page shows. */
+export const PAGE_QUERY_PARAMS = ['before'] as const;
+
+/**
+ * The URL a public page is cached under: the request URL keeping only the
+ * query parameters that change the page. Anything else (`?utm_source=…`,
+ * `?ref=…`) shares the plain page's copy, which is the one purges reach; kept
+ * in the key, such a copy could never be purged.
+ */
+export function pageCacheKeyUrl(url: string): string {
+  const parsed = new URL(url);
+  const kept = new URLSearchParams();
+  for (const name of PAGE_QUERY_PARAMS) {
+    const value = parsed.searchParams.get(name);
+    if (value !== null) kept.set(name, value);
+  }
+  parsed.search = kept.toString();
+  parsed.hash = '';
+  return parsed.toString();
+}
+
+/**
+ * An older page of a changelog (`?before=`). Purges name only the first page,
+ * so these always carry the short lifetime: a later page only changes when an
+ * update on it is edited, removed or backdated, and then within a minute.
+ */
+export function isOlderPage(url: string): boolean {
+  return new URL(url).searchParams.has('before');
+}
+
 /** How long a cached public page may live at the edge for this deployment. */
-export function pageEdgeTtl(env: CachePurgeSecrets): number {
+export function pageEdgeTtl(env: CachePurgeSecrets, url?: string): number {
+  if (url && isOlderPage(url)) return PUBLIC_PAGE_EDGE_TTL_SECONDS;
   return zonePurgeConfig(env) ? PURGED_PAGE_EDGE_TTL_SECONDS : PUBLIC_PAGE_EDGE_TTL_SECONDS;
 }
 
 /**
- * Cache-Control for every cached public page. Browsers ignore `s-maxage`, and
+ * Cache-Control for a cached public page. Browsers ignore `s-maxage`, and
  * with no `max-age` they keep no copy of their own, so only the edge caches it.
  */
-export function pageCacheControl(env: CachePurgeSecrets): string {
-  return `public, s-maxage=${pageEdgeTtl(env)}`;
+export function pageCacheControl(env: CachePurgeSecrets, url?: string): string {
+  return `public, s-maxage=${pageEdgeTtl(env, url)}`;
 }
 
 /**
@@ -195,13 +228,20 @@ export async function getCachedPage(
   env: CachePurgeSecrets,
 ): Promise<Response | undefined> {
   const cache = (caches as any).default as Cache;
-  const response = await cache.match(request);
+  const key = pageCacheKeyUrl(request.url);
+  const response = await cache.match(key);
   if (!response) return undefined;
-  if (outlivesPagePolicy(response, pageEdgeTtl(env))) {
-    await cache.delete(request);
+  if (outlivesPagePolicy(response, pageEdgeTtl(env, key))) {
+    await cache.delete(key);
     return undefined;
   }
   return response;
+}
+
+/** Store a rendered public page under its cache key (see pageCacheKeyUrl). */
+export async function cachePage(request: Request, response: Response): Promise<void> {
+  const cache = (caches as any).default as Cache;
+  await cache.put(pageCacheKeyUrl(request.url), response.clone());
 }
 
 export async function cacheResponse(request: Request, response: Response): Promise<void> {
