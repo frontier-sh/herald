@@ -381,6 +381,7 @@ Configurable via the admin panel or the `/api/settings` endpoint:
 | `project_description` | -- | Short description shown on the public page |
 | `auto_publish` | false | Automatically publish entries created via API/webhook |
 | `entry_grouping` | category | How entries are grouped on the public changelog (`category` or `section`) |
+| `public_item_limit` | 100 | How many of the newest updates (releases plus standalone entries) the changelog, embed, `embed.json` and RSS feed show, from 1 to 500. Set under **Customise > Display > Updates shown**. Older releases stay at their `/releases/<version>` links |
 | `ai_enabled` | false | Enable AI summarization of raw changelog content |
 | `ai_model` | `@cf/deepseek-ai/deepseek-v4.1-flash-1017` | Cloudflare Workers AI model to use |
 

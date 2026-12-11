@@ -22,7 +22,6 @@ import {
   deleteRelease,
   publishRelease,
   getReleaseVersionsForEntry,
-  type ReleaseWithEntries,
 } from '../services/releases';
 import {
   getAllSettings,
@@ -35,6 +34,7 @@ import {
   deleteAppSetting,
 } from '../services/settings';
 import { IGNORED_PATHS_SETTING, normalizeIgnorePatterns } from '../services/ignored-paths';
+import { fetchChangelogData, parseItemLimit, PUBLIC_ITEM_LIMIT_SETTING } from '../services/changelog-data';
 import {
   listApps,
   getApp,
@@ -85,7 +85,6 @@ import type {
   App,
   Category,
   EntryStatus,
-  EntryWithSection,
   ReleaseStatus,
 } from '../db/schema';
 
@@ -1422,35 +1421,6 @@ admin.post('/releases/:id/publish', async (c) => {
  * Kept here rather than reusing the public route's loader so the preview only
  * pays for what it renders.
  */
-async function fetchPreviewContent(
-  db: Bindings['DB'],
-  appId: number,
-): Promise<{ releases: ReleaseWithEntries[]; standaloneEntries: EntryWithSection[] }> {
-  const summaries = await listReleases(db, appId, { status: 'published' });
-  const releases: ReleaseWithEntries[] = [];
-  for (const summary of summaries) {
-    const full = await getRelease(db, appId, summary.id);
-    if (full) releases.push(full);
-  }
-
-  releases.sort((a, b) => {
-    const dateA = a.published_at || a.created_at;
-    const dateB = b.published_at || b.created_at;
-    return new Date(dateB).getTime() - new Date(dateA).getTime();
-  });
-
-  const published = await listEntries(db, appId, { status: 'published' });
-  const inRelease = new Set<number>();
-  for (const release of releases) {
-    for (const entry of release.entries) inRelease.add(entry.id);
-  }
-
-  return {
-    releases,
-    standaloneEntries: published.filter((e) => !inRelease.has(e.id)),
-  };
-}
-
 admin.get('/customise', async (c) => {
   const app = c.get('currentApp');
   const flash = getFlash(c);
@@ -1458,7 +1428,9 @@ admin.get('/customise', async (c) => {
   const baseUrl = requestBaseUrl(c);
 
   // Fetch changelog data for live preview
-  const { releases, standaloneEntries } = await fetchPreviewContent(c.env.DB, app.id);
+  // The same limited read the public page makes, so the preview shows what
+  // visitors see.
+  const { releases, standaloneEntries } = await fetchChangelogData(c.env.DB, app.id);
   const hasContent = releases.length > 0 || standaloneEntries.length > 0;
 
   // Example data if no published content exists
@@ -1702,11 +1674,13 @@ admin.post('/settings/display', async (c) => {
   const entryGrouping = body['entry_grouping'] === 'section' ? 'section' : 'category';
   const timezone = normalizeTimezone(body['timezone'] as string);
   const dateGrouping = body['date_grouping'] === 'month' ? 'month' : 'day';
+  const itemLimit = parseItemLimit(String(body[PUBLIC_ITEM_LIMIT_SETTING] ?? '').trim());
 
   try {
     await setAppSetting(c.env.DB, app.id, 'entry_grouping', entryGrouping);
     await setAppSetting(c.env.DB, app.id, 'timezone', timezone);
     await setAppSetting(c.env.DB, app.id, 'date_grouping', dateGrouping);
+    await setAppSetting(c.env.DB, app.id, PUBLIC_ITEM_LIMIT_SETTING, String(itemLimit));
 
     // Timezone & grouping affect every rendered page, including release detail
     // pages which aren't covered by the post-mutation shared-page purge.

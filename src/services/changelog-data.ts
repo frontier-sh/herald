@@ -11,79 +11,187 @@ type EntryRow = Omit<EntryWithSection, 'media'>;
 type ReleaseEntryRow = EntryRow & { _release_id: number };
 type MediaRow = EntryMedia & { entry_id: number };
 
+// ─── How much history a public page shows ───────────────
+
+/**
+ * App setting: how many updates (releases plus standalone entries, newest
+ * first) the changelog, embed, embed.json and RSS feed show.
+ */
+export const PUBLIC_ITEM_LIMIT_SETTING = 'public_item_limit';
+
+/**
+ * Default number of updates shown. A render reads and ships only this much,
+ * however long the history grows, so page weight, render CPU and D1 rows read
+ * stay flat.
+ */
+export const DEFAULT_PUBLIC_ITEM_LIMIT = 100;
+
+/** The most an app can be set to show. */
+export const MAX_PUBLIC_ITEM_LIMIT = 500;
+
+/**
+ * The limit a stored or submitted value means: a whole number clamped to
+ * 1..MAX_PUBLIC_ITEM_LIMIT, or the default when it is missing or not a number.
+ * Mirrors ITEM_LIMIT_SQL, which applies the same rule inside the query.
+ */
+export function parseItemLimit(raw: string | null | undefined): number {
+  const value = raw ?? '';
+  if (!/^\d+$/.test(value)) return DEFAULT_PUBLIC_ITEM_LIMIT;
+  return Math.min(Math.max(Number(value), 1), MAX_PUBLIC_ITEM_LIMIT);
+}
+
+/**
+ * The app's item limit, computed in SQL so the page needs no separate settings
+ * read before its batch. `?1` is the app id.
+ */
+const ITEM_LIMIT_SQL = `COALESCE(
+  (SELECT MIN(MAX(CAST(value AS INTEGER), 1), ${MAX_PUBLIC_ITEM_LIMIT})
+   FROM app_settings
+   WHERE app_id = ?1 AND key = '${PUBLIC_ITEM_LIMIT_SETTING}'
+     AND value GLOB '[0-9]*' AND value NOT GLOB '*[^0-9]*'),
+  ${DEFAULT_PUBLIC_ITEM_LIMIT})`;
+
+// The newest `limit` updates — published releases and standalone entries
+// together — by the date the page shows: release_date / entry_date, else
+// published_at, else created_at. Dates are stored in mixed formats (some with a
+// UTC offset), so they are compared through datetime(), which normalises to UTC
+// the way parseStoredDate() does; a date it can't read is NULL and sorts last.
+// Ties go to the higher id.
+//
+// Every walk below runs over an index from migration 0014 (the expressions
+// match it exactly), so a render reads roughly as many rows as it shows however
+// long the history is:
+// - release_candidates: the newest `limit` releases.
+// - entry_candidates: the newest `limit` standalone entries, no older than the
+//   oldest of those releases when there are `limit` of them. Without that
+//   bound an app whose entries nearly all sit in releases (the common case for
+//   GitHub-driven changelogs) would walk its whole history looking for
+//   standalone ones that could never make the cut.
+// - undated_entries: standalone entries with an unreadable date, which can only
+//   make the cut when there is no bound.
+//
+// A standalone entry is a published entry in no published release of the app,
+// matching how the page has always split them. CROSS JOIN keeps SQLite driving
+// that check from release_entries(entry_id) rather than scanning every release
+// per entry.
+const ENTRY_SHOWN_AT = 'datetime(COALESCE(e.entry_date, e.published_at, e.created_at))';
+const STANDALONE = `e.app_id = ?1 AND e.status = 'published'
+      AND NOT EXISTS (
+        SELECT 1 FROM release_entries re CROSS JOIN releases r ON r.id = re.release_id
+        WHERE re.entry_id = e.id AND r.app_id = ?1 AND r.status = 'published')`;
+const PICKED = `
+  release_candidates AS (
+    SELECT id, datetime(COALESCE(release_date, published_at, created_at)) AS shown_at
+    FROM releases
+    WHERE app_id = ?1 AND status = 'published'
+    ORDER BY shown_at DESC, id DESC
+    LIMIT ${ITEM_LIMIT_SQL}),
+  entry_cutoff AS (
+    SELECT CASE WHEN COUNT(*) >= ${ITEM_LIMIT_SQL} AND COUNT(shown_at) = COUNT(*)
+                THEN MIN(shown_at) END AS shown_at
+    FROM release_candidates),
+  entry_candidates AS (
+    SELECT e.id, ${ENTRY_SHOWN_AT} AS shown_at
+    FROM entries e
+    WHERE ${ENTRY_SHOWN_AT} >= COALESCE((SELECT shown_at FROM entry_cutoff), '')
+      AND ${STANDALONE}
+    ORDER BY shown_at DESC, e.id DESC
+    LIMIT ${ITEM_LIMIT_SQL}),
+  undated_entries AS (
+    SELECT e.id, NULL AS shown_at
+    FROM entries e
+    WHERE ${ENTRY_SHOWN_AT} IS NULL AND (SELECT shown_at FROM entry_cutoff) IS NULL
+      AND ${STANDALONE}
+    ORDER BY e.id DESC
+    LIMIT ${ITEM_LIMIT_SQL}),
+  picked AS MATERIALIZED (
+    SELECT kind, id FROM (
+      SELECT 'release' AS kind, id, shown_at FROM release_candidates
+      UNION ALL
+      SELECT 'entry' AS kind, id, shown_at FROM entry_candidates
+      UNION ALL
+      SELECT 'entry' AS kind, id, shown_at FROM undated_entries)
+    ORDER BY shown_at DESC, id DESC
+    LIMIT ${ITEM_LIMIT_SQL}),
+  picked_releases AS (SELECT id FROM picked WHERE kind = 'release'),
+  picked_standalone AS (SELECT id FROM picked WHERE kind = 'entry')`;
+
 /** The rows one changelog render needs, as read from D1. */
 export interface ChangelogRows {
   settings: { key: string; value: string | null }[];
-  /** Published releases, newest created first. */
+  /** The published releases among the newest updates, newest created first. */
   releases: Release[];
-  /** Entries of published releases, grouped by release and in release order. */
+  /** Entries of those releases, grouped by release and in release order. */
   releaseEntries: ReleaseEntryRow[];
-  /** Published entries, newest created first. */
-  publishedEntries: EntryRow[];
+  /** The standalone entries among the newest updates, newest created first. */
+  standaloneEntries: EntryRow[];
   /** Media of every entry above, by entry and in display order. */
   media: MediaRow[];
 }
 
 /**
- * Read everything a changelog render needs in one D1 round trip.
+ * Read what a changelog render needs in one D1 round trip.
  *
  * A cache miss in a data centre far from the database pays the full round-trip
  * time for every sequential query, so this is a single batch rather than one
- * query per release. It returns the same rows listReleases, getRelease,
- * listEntries and getAllAppSettings would.
+ * query per release. Only the app's newest updates (its item limit) are read.
  */
 export async function readChangelogRows(db: D1Database, appId: number): Promise<ChangelogRows> {
-  const [settings, releases, releaseEntries, publishedEntries, media] = await db.batch<any>([
-    db.prepare('SELECT key, value FROM app_settings WHERE app_id = ?').bind(appId),
+  const [settings, releases, releaseEntries, standaloneEntries, media] = await db.batch<any>([
+    db.prepare('SELECT key, value FROM app_settings WHERE app_id = ?1').bind(appId),
     db
       .prepare(
-        `SELECT * FROM releases WHERE app_id = ? AND status = 'published'
-         ORDER BY created_at DESC`,
+        `WITH ${PICKED}
+         SELECT * FROM releases WHERE id IN (SELECT id FROM picked_releases)
+         ORDER BY created_at DESC, id DESC`,
       )
       .bind(appId),
-    // Same rows and order as getRelease, for every published release at once.
+    // Same rows and order as getRelease, for every picked release at once.
+    // CROSS JOIN fixes the join order: left to choose, SQLite walks every entry
+    // of the app and probes each picked release for it, which at 10k entries
+    // reads millions of rows to return a few thousand.
     db
       .prepare(
-        `SELECT re.release_id AS _release_id, e.*, s.name AS section_name
-         FROM release_entries re
-         INNER JOIN releases r ON r.id = re.release_id
-         INNER JOIN entries e ON e.id = re.entry_id
+        `WITH ${PICKED}
+         SELECT re.release_id AS _release_id, e.*, s.name AS section_name
+         FROM picked_releases p
+         CROSS JOIN release_entries re ON re.release_id = p.id
+         CROSS JOIN entries e ON e.id = re.entry_id
          LEFT JOIN sections s ON e.section_id = s.id AND s.app_id = e.app_id
-         WHERE r.app_id = ? AND r.status = 'published' AND e.app_id = ?
+         WHERE e.app_id = ?1
          ORDER BY re.release_id, re.sort_order ASC`,
       )
-      .bind(appId, appId),
-    // Same rows and order as listEntries(db, appId, { status: 'published' }).
+      .bind(appId),
     db
       .prepare(
-        `SELECT e.*, s.name AS section_name
+        `WITH ${PICKED}
+         SELECT e.*, s.name AS section_name
          FROM entries e
          LEFT JOIN sections s ON e.section_id = s.id AND s.app_id = e.app_id
-         WHERE e.app_id = ? AND e.status = 'published'
-         ORDER BY e.created_at DESC`,
+         WHERE e.id IN (SELECT id FROM picked_standalone)
+         ORDER BY e.created_at DESC, e.id DESC`,
       )
       .bind(appId),
     // Media for both sets of entries above.
     db
       .prepare(
-        `SELECT m.entry_id, m.url, m.alt, m.caption, m.width, m.height
-         FROM entry_media m
-         WHERE m.entry_id IN (
-           SELECT id FROM entries WHERE app_id = ? AND status = 'published'
+        `WITH ${PICKED}
+         , shown(id) AS (
+           SELECT re.entry_id FROM picked_releases p
+           CROSS JOIN release_entries re ON re.release_id = p.id
            UNION
-           SELECT re.entry_id FROM release_entries re
-           INNER JOIN releases r ON r.id = re.release_id
-           WHERE r.app_id = ? AND r.status = 'published'
-         )
+           SELECT id FROM picked_standalone)
+         SELECT m.entry_id, m.url, m.alt, m.caption, m.width, m.height
+         FROM shown CROSS JOIN entry_media m ON m.entry_id = shown.id
          ORDER BY m.entry_id, m.position`,
       )
-      .bind(appId, appId),
+      .bind(appId),
   ]);
   return {
     settings: settings.results,
     releases: releases.results,
     releaseEntries: releaseEntries.results,
-    publishedEntries: publishedEntries.results,
+    standaloneEntries: standaloneEntries.results,
     media: media.results,
   };
 }
@@ -131,15 +239,7 @@ export function assembleChangelog(rows: ChangelogRows) {
     return new Date(dateB).getTime() - new Date(dateA).getTime();
   });
 
-  const releaseEntryIds = new Set<number>();
-  for (const r of releases) {
-    for (const e of r.entries) {
-      releaseEntryIds.add(e.id);
-    }
-  }
-  const standaloneEntries: EntryWithSection[] = rows.publishedEntries
-    .filter((e) => !releaseEntryIds.has(e.id))
-    .map(withMedia);
+  const standaloneEntries: EntryWithSection[] = rows.standaloneEntries.map(withMedia);
 
   const logoKey = settings['logo_image_key'] || '';
   const faviconKey = settings['favicon_image_key'] || '';

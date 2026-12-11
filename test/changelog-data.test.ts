@@ -93,7 +93,7 @@ function rows(): ChangelogRows {
       { ...entry(3), _release_id: 10 },
       { ...entry(2, { status: 'draft' }), _release_id: 11 },
     ],
-    publishedEntries: [entry(4), entry(3), entry(1)],
+    standaloneEntries: [entry(4)],
     media: [
       { entry_id: 1, url: '/images/a.webp', alt: 'a', caption: null, width: 10, height: 10 },
       { entry_id: 1, url: '/images/b.webp', alt: 'b', caption: null, width: null, height: null },
@@ -143,11 +143,6 @@ test('releases are newest first by publish date, falling back to creation', () =
   // v1.1.25 (created 12-10). v1.1.25 was published 12-12, so it leads.
   const data = assembleChangelog(rows());
   assert.deepEqual(data.releases.map((r) => r.version), ['v1.1.25', 'v1.1.24']);
-});
-
-test('standalone entries exclude anything already shown in a release', () => {
-  const data = assembleChangelog(rows());
-  assert.deepEqual(data.standaloneEntries.map((e) => e.id), [4]);
 });
 
 test('media is attached to each entry in display order', () => {
