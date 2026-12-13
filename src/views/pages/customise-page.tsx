@@ -5,6 +5,12 @@ import { ScopeBanner } from '../components/scope-banner';
 import { Changelog, CATEGORY_COLORS } from './changelog';
 import { CHANGELOG_THEMES, resolveThemeId } from '../../services/themes';
 import { listTimezones } from '../../services/datetime';
+import {
+  DEFAULT_PUBLIC_ITEM_LIMIT,
+  MAX_PUBLIC_ITEM_LIMIT,
+  PUBLIC_ITEM_LIMIT_SETTING,
+  parseItemLimit,
+} from '../../services/changelog-data';
 
 interface ReleaseWithEntries extends Release {
   entries: EntryWithSection[];
@@ -55,6 +61,7 @@ export const CustomisePage: FC<CustomisePageProps> = ({
   const showDescription = settings['show_description'] !== 'false';
   const hideAttribution = settings['hide_attribution'] === 'true';
   const timezones = listTimezones();
+  const itemLimit = parseItemLimit(settings[PUBLIC_ITEM_LIMIT_SETTING]);
 
   // Every public URL on this page belongs to the app being customised, which is
   // only the site root when that app is the default one.
@@ -91,7 +98,7 @@ export const CustomisePage: FC<CustomisePageProps> = ({
         {/* Display Section */}
         <SettingsSection
           title="Display"
-          description="Control how entries are grouped on your public changelog."
+          description="Control how entries are grouped on your public changelog, and how many show per page."
         >
           <form method="post" action="/admin/settings/display">
             <div class="form-group">
@@ -149,6 +156,26 @@ export const CustomisePage: FC<CustomisePageProps> = ({
                   <option value={tz} selected={tz === currentTimezone}>{tz}</option>
                 ))}
               </select>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="public_item_limit">Updates per page</label>
+              <p class="form-hint">
+                How many releases and standalone entries each page of your changelog, embed and JSON
+                feed shows before linking to older ones, and how many the RSS feed carries (default{' '}
+                {DEFAULT_PUBLIC_ITEM_LIMIT}, up to {MAX_PUBLIC_ITEM_LIMIT}).
+              </p>
+              <input
+                type="number"
+                id="public_item_limit"
+                name={PUBLIC_ITEM_LIMIT_SETTING}
+                class="form-input"
+                min="1"
+                max={String(MAX_PUBLIC_ITEM_LIMIT)}
+                step="1"
+                style="max-width: 8rem;"
+                value={String(itemLimit)}
+              />
             </div>
 
             <div class="settings-section-footer">

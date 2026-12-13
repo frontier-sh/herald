@@ -31,6 +31,7 @@ test('the API settings allowlist covers the per-app keys the API must serve', ()
     'slack_webhook_url',
     'slack_notifications_enabled',
     'source_repo',
+    'public_item_limit',
   ]) {
     assert.ok(PER_APP_SETTING_KEYS.includes(key), `${key} should be settable per app`);
   }

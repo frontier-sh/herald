@@ -18,6 +18,7 @@ export const PER_APP_SETTING_KEYS: readonly string[] = [
   'entry_grouping',
   'timezone',
   'date_grouping',
+  'public_item_limit',
   'theme',
   'primary_color',
   'logo_image_key',

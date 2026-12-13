@@ -62,9 +62,15 @@ export interface EmbedJsonInput {
 
 /**
  * `origin` is the site origin (images live at its root); `changelogUrl` is the
- * app's public page, origin plus the app's base path.
+ * app's public page, origin plus the app's base path. `nextUrl` is the next
+ * (older) page of this document, or null on the last page.
  */
-export function buildEmbedJson(data: EmbedJsonInput, origin: string, changelogUrl: string) {
+export function buildEmbedJson(
+  data: EmbedJsonInput,
+  origin: string,
+  changelogUrl: string,
+  nextUrl: string | null = null,
+) {
   return {
     projectName: data.projectName,
     projectDescription: data.projectDescription,
@@ -83,5 +89,6 @@ export function buildEmbedJson(data: EmbedJsonInput, origin: string, changelogUr
       entries: r.entries.map((e) => embedEntry(e, origin)),
     })),
     standaloneEntries: data.standaloneEntries.map((e) => embedEntry(e, origin)),
+    nextUrl,
   };
 }

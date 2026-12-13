@@ -28,6 +28,10 @@ interface ChangelogProps {
   dateGrouping?: DateGrouping;
   showTitle?: boolean;
   showDescription?: boolean;
+  /** Link to the next (older) page of updates, when there is one. */
+  olderHref?: string | null;
+  /** Link back to the newest updates, on every page but the first. */
+  newestHref?: string | null;
 }
 
 interface DateBucket {
@@ -304,6 +308,8 @@ export const Changelog: FC<ChangelogProps> = ({
   dateGrouping = 'day',
   showTitle = true,
   showDescription = true,
+  olderHref = null,
+  newestHref = null,
 }) => {
   const hasContent = releases.length > 0 || standaloneEntries.length > 0;
   const allCategories = collectCategories(releases, standaloneEntries);
@@ -384,11 +390,31 @@ export const Changelog: FC<ChangelogProps> = ({
             ))}
           </div>
         </div>
+      ) : newestHref ? (
+        <div class="changelog-empty">
+          <h2>No older updates</h2>
+          <p>You've reached the beginning of the changelog.</p>
+        </div>
       ) : (
         <div class="changelog-empty">
           <h2>No updates yet</h2>
           <p>Check back soon for the latest changes and improvements.</p>
         </div>
+      )}
+
+      {(olderHref || newestHref) && (
+        <nav class="changelog-view-more changelog-pagination" aria-label="More updates">
+          {newestHref && (
+            <a class="changelog-view-more-link" href={newestHref}>
+              &larr; Latest updates
+            </a>
+          )}
+          {olderHref && (
+            <a class="changelog-view-more-link" href={olderHref} rel="next">
+              Older updates &rarr;
+            </a>
+          )}
+        </nav>
       )}
     </div>
   );
