@@ -1,0 +1,10 @@
+# Local dev vars (optional). Copy to .dev.vars. GitHub App credentials are
+# created by Herald's in-app setup wizard and stored in D1.
+
+# Public origin of the deployment. Detected from the request if unset.
+BASE_URL=
+
+# Optional: purge public pages from every Cloudflare data centre after a change.
+# Set both as secrets in production (`npx wrangler secret put`).
+# CACHE_PURGE_ZONE_ID=
+# CACHE_PURGE_API_TOKEN=

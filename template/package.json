@@ -1,0 +1,24 @@
+{
+  "name": "herald",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "herald check",
+    "deploy": "herald check && wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev",
+    "check": "herald check"
+  },
+  "dependencies": {
+    "@frontiersh/herald": "0.1.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.165.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "BASE_URL": {
+        "description": "Optional. Your changelog's public origin, e.g. https://changelog.example.com. Leave empty to detect it from each request."
+      }
+    }
+  }
+}

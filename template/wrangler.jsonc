@@ -1,0 +1,67 @@
+// Your Herald's Cloudflare config. This file is yours: rename the Worker and
+// its resources, add a database_id, routes or vars as you like. Herald itself
+// comes from the @frontiersh/herald package, so updating Herald never touches
+// this file. `herald check` (run before every build and deploy) tells you if a
+// new Herald version needs a binding added here.
+{
+  "name": "herald",
+  "compatibility_date": "2026-11-18",
+  "main": "node_modules/@frontiersh/herald/dist/index.js",
+  "workers_dev": true,
+  "preview_urls": false,
+
+  // D1 database. Cloudflare provisions it by name on the first deploy. Herald's
+  // migrations ship with the package and are applied by `npm run deploy`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "herald-db",
+      "migrations_dir": "node_modules/@frontiersh/herald/migrations"
+    }
+  ],
+
+  // Workers AI
+  "ai": {
+    "binding": "AI"
+  },
+
+  // Queue for AI summarization: produced and consumed by this Worker.
+  "queues": {
+    "producers": [
+      {
+        "binding": "CHANGELOG_QUEUE",
+        "queue": "herald-queue"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "herald-queue",
+        "max_batch_size": 1
+      }
+    ]
+  },
+
+  // R2 storage for images
+  "r2_buckets": [
+    {
+      "binding": "IMAGE_STORE",
+      "bucket_name": "herald-images"
+    }
+  ],
+
+  // Cloudflare Images (optimization)
+  "images": {
+    "binding": "IMAGES"
+  },
+
+  // Herald's static assets, from the package
+  "assets": {
+    "directory": "node_modules/@frontiersh/herald/dist/client"
+  },
+
+  // Public origin, e.g. "https://changelog.example.com". Optional: detected
+  // from the request when empty.
+  "vars": {
+    "BASE_URL": ""
+  }
+}

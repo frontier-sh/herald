@@ -1,0 +1,59 @@
+# Publishes @frontiersh/herald to npm whenever main has a version that isn't
+# on npm yet, then tags it and creates a GitHub release with generated notes.
+# Installations pick the new version up through their Dependabot pull requests.
+#
+# To release: run `npm run release -- patch` (or minor, major, or 1.2.3) on a
+# branch, open a pull request, and merge it. That's all.
+#
+# Auth: npm trusted publishing (OIDC) once it's configured for this repo and
+# workflow on npmjs.com; until then, an NPM_TOKEN repository secret.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch: # re-run by hand if a publish failed
+
+concurrency: release
+
+permissions:
+  contents: write # tag and GitHub release
+  id-token: write # npm trusted publishing and provenance
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check whether this version is already published
+        id: version
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if npm view "@frontiersh/herald@$version" version >/dev/null 2>&1; then
+            echo "@frontiersh/herald@$version is already on npm; nothing to release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.publish == 'true'
+        run: npm ci
+      - if: steps.version.outputs.publish == 'true'
+        run: npm run typecheck
+      - if: steps.version.outputs.publish == 'true'
+        run: npm test
+      - if: steps.version.outputs.publish == 'true'
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Tag and create the GitHub release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
