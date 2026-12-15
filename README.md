@@ -434,7 +434,7 @@ Every build runs `herald check` first. It compares your `wrangler.jsonc` with wh
 
 ### Moving from a template copy
 
-Installations made before Herald became a package are full copies of this repo, updated with `npm run update`. Switch one over once; after that, updates are the Dependabot pull requests above. Don't run `npm run update` again: it would merge Herald's source back in.
+Installations made before Herald became a package are full copies of this repo, updated with `npm run update`. Switch one over once; after that, updates are the Dependabot pull requests above. Herald no longer has `npm run update`, but an unconverted copy still has its old one: don't run it, because it would merge Herald's source back in. `convert` removes it.
 
 You'll need a local clone of your installation with a clean working tree, Node.js 22 or later, and its config in `wrangler.jsonc` or `wrangler.json`. `convert` doesn't read `wrangler.toml`.
 
