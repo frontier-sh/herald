@@ -1,0 +1,18 @@
+# Opens a pull request whenever a new Herald version is published. Each one
+# changes only package.json and package-lock.json, so merge it however you
+# like (squash is fine). Workers Builds redeploys when it lands, and
+# `npm run deploy` applies any new database migrations first.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: "@frontiersh/herald"
+      - dependency-name: wrangler
+    groups:
+      wrangler:
+        patterns: ["wrangler"]
+    commit-message:
+      prefix: Update

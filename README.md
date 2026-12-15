@@ -2,7 +2,7 @@
 
 **Open-source changelog app powered by Cloudflare Workers**
 
-A self-hosted changelog solution that makes it easy to track, manage, and publish software changes. Use the template, deploy, and stay in sync with upstream updates — all from a private repo.
+A self-hosted changelog solution that makes it easy to track, manage, and publish software changes. Herald ships as an npm package (`@frontiersh/herald`): your repo holds only your Cloudflare config, and updates arrive as one-line Dependabot pull requests.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -20,23 +20,23 @@ A self-hosted changelog solution that makes it easy to track, manage, and publis
 - RSS feed for subscribers
 - Public changelog page for your users
 - One-click GitHub App setup — no OAuth app to manage, scoped to repo collaborators
-- One-command upstream sync (`npm run update`) to pull the latest Herald release
+- Updates as a version bump: Dependabot opens a pull request, you merge it, Workers Builds redeploys
 - Runs on Cloudflare Workers -- fast, global, free tier friendly
 
 ## Setup
 
-Deploy your own copy, then click through an in-app wizard that creates a private GitHub App for you. No OAuth app to create, no client IDs or secrets to copy.
+Deploy your own installation, then click through an in-app wizard that creates a private GitHub App for you. No OAuth app to create, no client IDs or secrets to copy.
 
 ### 1. Deploy to Cloudflare
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/frontier-sh/herald)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/frontier-sh/herald/tree/main/template)
 
-Click the button. Cloudflare reads `wrangler.jsonc` and, in one flow:
+Click the button. Cloudflare reads the [installation template](template/) and, in one flow:
 
-- creates a private copy of this repo on your GitHub account,
+- creates a private repo on your GitHub account holding just your config: `wrangler.jsonc`, a `package.json` that depends on `@frontiersh/herald`, and a Dependabot config,
 - auto-provisions the D1 database, R2 bucket, queue, and AI binding,
 - sets up Workers Builds so every push to your repo redeploys automatically, and
-- builds and deploys the Worker.
+- deploys the Worker.
 
 When it finishes you'll have a live URL at `https://herald.<your-subdomain>.workers.dev`.
 
@@ -44,13 +44,14 @@ When it finishes you'll have a live URL at `https://herald.<your-subdomain>.work
 <summary>Prefer the CLI?</summary>
 
 ```sh
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+npx @frontiersh/herald@latest init my-herald
+cd my-herald
 npm install
-npm run build && npm run deploy   # Cloudflare auto-provisions D1/R2/queue on first deploy
+npx wrangler login
+npm run deploy   # Cloudflare auto-provisions D1/R2/queue on first deploy
 ```
 
-Then connect Workers Builds for auto-deploy: in the dashboard go to **Workers & Pages > herald > Settings > Builds**, click **Connect**, and select your repo (build command `npm run build`, deploy command `npm run deploy`).
+Push the folder to a GitHub repo, then connect Workers Builds for auto-deploy: in the dashboard go to **Workers & Pages > herald > Settings > Builds**, click **Connect**, and select your repo (build command `npm run build`, deploy command `npm run deploy`).
 </details>
 
 ### 2. Run the in-app GitHub App setup wizard
@@ -65,11 +66,9 @@ That's it. No `wrangler secret put`, no OAuth app, no client ID / client secret 
 
 ### Custom domain (optional)
 
-By default the Worker is served at `https://herald.<your-subdomain>.workers.dev`. To bind your own domain, add it in the Cloudflare dashboard under **Workers & Pages > herald > Settings > Domains & Routes > Add** (the zone must already be in the same Cloudflare account).
+By default the Worker is served at `https://herald.<your-subdomain>.workers.dev`. To bind your own domain, add it in the Cloudflare dashboard under **Workers & Pages > herald > Settings > Domains & Routes > Add** (the zone must already be in the same Cloudflare account), or add a [`routes`](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) entry to your `wrangler.jsonc`. That file is yours; updating Herald never touches it.
 
-> Configure the custom domain in the dashboard rather than adding `routes` to `wrangler.jsonc`. Keeping `wrangler.jsonc` identical to upstream is what lets `npm run update` merge cleanly with no conflicts.
-
-Then set the `BASE_URL` var (in the dashboard, or `wrangler secret put`) to your custom origin (e.g. `https://changelog.example.com`) so RSS/canonical links and the AI-summary cache purge use the right host.
+Then set the `BASE_URL` var in `wrangler.jsonc` to your custom origin (e.g. `https://changelog.example.com`) so RSS/canonical links and the AI-summary cache purge use the right host.
 
 ### Instant global cache purge (optional)
 
@@ -90,9 +89,11 @@ Purged URLs are built on `BASE_URL`, or on the host the change came in on when `
 
 Older pages of a changelog (`?before=…`) always keep the one-minute lifetime, since purges name only the first page. Their contents don't shift when something new is published, so they only change when an update on them is edited or removed. Query strings that don't change a page, such as `?utm_source=…`, are left out of the cache key, so tagged links share the plain page's copy and are purged with it.
 
-Secrets are not part of `wrangler.jsonc`, so `npm run update` keeps them. If a purge fails (for example, the token has expired), Herald logs the error, and copies it missed can stay up to a day. If you remove the secrets, Herald goes back to one-minute caching and drops the day-long copies the next time each is read.
+Secrets live on the Worker, not in your repo, so updating Herald keeps them. If a purge fails (for example, the token has expired), Herald logs the error, and copies it missed can stay up to a day. If you remove the secrets, Herald goes back to one-minute caching and drops the day-long copies the next time each is read.
 
 ## Local development
+
+This section is for working on Herald itself, in this repo. To run your own installation locally, use `npm run dev` in it.
 
 ```sh
 cp .dev.vars.example .dev.vars   # optional — only BASE_URL is needed
@@ -146,7 +147,7 @@ When the newest commit is dropped, the entry's title and commit SHA move to the 
 If you ever need to start over (e.g. moved deployments, want to point at a different repo), delete the row in D1 and reload:
 
 ```sh
-npx wrangler d1 execute herald-db --remote --command "DELETE FROM github_app_config WHERE id = 1"
+npx wrangler d1 execute DB --remote --command "DELETE FROM github_app_config WHERE id = 1"
 ```
 
 Then reload — the setup wizard runs again.
@@ -365,6 +366,8 @@ GitHub App credentials and the repo access gate are stored in D1 (table `github_
 
 ### Cloudflare Resources
 
+Default names, from the [template](template/wrangler.jsonc). Rename any of them in your `wrangler.jsonc`.
+
 | Resource | Name | Purpose |
 |----------|------|---------|
 | D1 Database | `herald-db` | Stores entries, releases, settings, and API keys |
@@ -405,7 +408,8 @@ Configurable via the admin panel or the `/api/settings` endpoint:
 ```
 herald/
   action/           # GitHub Action (composite, bash + curl)
-  migrations/       # D1 database migrations
+  bin/              # The `herald` CLI shipped in the package (init, check, convert)
+  migrations/       # D1 database migrations (shipped in the package)
   src/
     client/         # Client-side JS and CSS
     db/             # Database schema types
@@ -416,22 +420,35 @@ herald/
   test/             # node --test suites; test/support/ runs the API router
                     # and queue handler against an in-memory SQLite D1 with
                     # every migration applied
-  wrangler.jsonc    # Cloudflare Workers config
+  template/         # An installation: what the Deploy button and `herald init` create
+  wrangler.jsonc    # Cloudflare Workers config, for developing Herald itself
 ```
 
-## Staying in sync with upstream
+## Updating
 
-When a new Herald version ships, pull it into your copy with one command:
+An installation depends on the `@frontiersh/herald` npm package, which holds all of Herald: the built Worker, its static assets and its D1 migrations. Your repo holds only `wrangler.jsonc` (names, IDs, vars, routes) and `package.json` (which Herald version), so there's nothing to merge.
+
+When a new version is published, Dependabot opens a pull request that changes only `package.json` and `package-lock.json`. Merge it however you like (squash is fine). Workers Builds then runs `npm run deploy`, which applies any new D1 migrations and deploys the new version. To update by hand instead, run `npm install @frontiersh/herald@latest` and push.
+
+Every build runs `herald check` first. It compares your `wrangler.jsonc` with what the new version needs (bindings, queue consumers, compatibility date and flags). If something is missing, the build fails before deploying, with the exact entry to add, and your live Worker keeps running the previous version.
+
+### Moving from a template copy
+
+Installations made before Herald became a package are full copies of this repo, updated with `npm run update`. To switch one over, run this at its root on a new branch:
 
 ```sh
-npm run update
+git checkout -b herald-package
+npx @frontiersh/herald@latest convert
+git add -A && git commit -m "Install Herald from npm"
 ```
 
-This fetches the latest from `frontier-sh/herald`, merges it into a `sync/upstream` branch, pushes it, and opens a pull request (using your GitHub CLI login — if `gh` isn't installed it prints a compare link instead). Review the PR, merge it, and Workers Builds redeploys automatically.
+`convert` removes Herald's files (`src/`, `migrations/`, `test/`, `scripts/` and so on) and writes a `package.json` that depends on the package. It points your `wrangler.jsonc` at the package and keeps everything else in it (worker and resource names, `database_id`, `BASE_URL`, routes) and its comments. It also adds the Dependabot config. Open a pull request and merge it. D1 tracks applied migrations by file name and the package ships the same files, so only migrations newer than your last sync run. If you had changed Herald's code itself, those changes are removed with `src/`; they stay in your git history.
 
-Your own changes (a renamed worker or resources, a `database_id`, `BASE_URL`) are kept: the script merges from the upstream commit your copy last matched, and records the commit it synced to in `.herald-upstream`, so this works on the first sync from the template and after squash-merged sync PRs. If your changes and upstream's touch the same lines, it stops so you can resolve them on the `sync/upstream` branch. Pass `npm run update -- --auto-resolve` to take upstream's side of those lines instead; the PR then lists the files affected.
+### Releasing (maintainers)
 
-Requirements: a local clone of your repo and an authenticated [GitHub CLI](https://cli.github.com/) (`gh auth login`). To point at a different upstream, set `HERALD_UPSTREAM` (and optionally `HERALD_UPSTREAM_BRANCH`) when running, e.g. `HERALD_UPSTREAM=https://github.com/me/herald.git npm run update`.
+On a branch, run `npm run release -- patch` (or `minor`, `major`, or an exact version such as `0.2.0`), then commit and merge it. Coding agents do this when they finish a branch; see [AGENTS.md](AGENTS.md). This sets the version in `package.json` and pins it in `template/package.json`. When a version that isn't on npm yet lands on `main`, [`.github/workflows/release.yml`](.github/workflows/release.yml) runs the typecheck and tests, publishes the package to npm with provenance, and tags it with a GitHub release whose notes list the merged pull requests. Publishing uses npm trusted publishing or an `NPM_TOKEN` secret. There's no tag to push by hand.
+
+If you add a binding or raise the compatibility date in `wrangler.jsonc`, make the same change in `template/wrangler.jsonc`; a test fails until they match. Installations are told what to add by `herald check`, so mention it in the release notes too.
 
 ## Contributing
 

@@ -1,30 +1,54 @@
 {
-  "name": "herald",
+  "name": "@frontiersh/herald",
   "version": "0.1.0",
   "type": "module",
-  "private": true,
-  "description": "Open-source changelog app powered by Cloudflare Workers",
+  "description": "Open-source changelog app for Cloudflare Workers",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/frontier-sh/herald.git"
+  },
+  "homepage": "https://github.com/frontier-sh/herald#readme",
+  "keywords": [
+    "changelog",
+    "cloudflare-workers",
+    "hono",
+    "d1"
+  ],
+  "exports": {
+    ".": "./dist/index.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "herald": "bin/herald.mjs"
+  },
+  "files": [
+    "dist/index.js",
+    "dist/client",
+    "migrations",
+    "bin",
+    "template"
+  ],
   "scripts": {
     "dev": "vite",
     "build": "vite build && vite build --mode client && cp -r public/* dist/client/assets/ 2>/dev/null || true",
-    "deploy": "wrangler d1 migrations apply herald-db --remote && wrangler deploy",
-    "db:migrate": "wrangler d1 migrations apply herald-db --local",
-    "db:migrate:prod": "wrangler d1 migrations apply herald-db --remote",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply DB --local",
+    "db:migrate:prod": "wrangler d1 migrations apply DB --remote",
     "test": "node --import ./test/support/resolve-ts.ts --test test/*.test.ts",
     "types": "wrangler types --strict-vars=false --include-main-module=false",
     "typecheck": "wrangler types --strict-vars=false --include-main-module=false --check && tsc --noEmit",
     "ai:harness": "node scripts/ai-harness.mjs",
-    "update": "bash scripts/update.sh"
-  },
-  "dependencies": {
-    "easymde": "^2.21.0",
-    "hono": "^4.13.19",
-    "marked": "^18.2.1"
+    "prepack": "npm run build",
+    "release": "node scripts/release.mjs"
   },
   "devDependencies": {
     "@hono/vite-build": "^1.11.1",
     "@hono/vite-dev-server": "^0.26.1",
     "@tailwindcss/vite": "^4.3.5",
+    "easymde": "^2.21.0",
+    "hono": "^4.13.19",
+    "marked": "^18.2.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
