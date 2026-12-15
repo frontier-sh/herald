@@ -434,15 +434,31 @@ Every build runs `herald check` first. It compares your `wrangler.jsonc` with wh
 
 ### Moving from a template copy
 
-Installations made before Herald became a package are full copies of this repo, updated with `npm run update`. To switch one over, run this at its root on a new branch:
+Installations made before Herald became a package are full copies of this repo, updated with `npm run update`. Switch one over once; after that, updates are the Dependabot pull requests above. Don't run `npm run update` again: it would merge Herald's source back in.
 
-```sh
-git checkout -b herald-package
-npx @frontiersh/herald@latest convert
-git add -A && git commit -m "Install Herald from npm"
-```
+You'll need a local clone of your installation with a clean working tree, Node.js 22 or later, and its config in `wrangler.jsonc` or `wrangler.json`. `convert` doesn't read `wrangler.toml`.
 
-`convert` removes Herald's files (`src/`, `migrations/`, `test/`, `scripts/` and so on) and writes a `package.json` that depends on the package. It points your `wrangler.jsonc` at the package and keeps everything else in it (worker and resource names, `database_id`, `BASE_URL`, routes) and its comments. It also adds the Dependabot config. Open a pull request and merge it. D1 tracks applied migrations by file name and the package ships the same files, so only migrations newer than your last sync run. If you had changed Herald's code itself, those changes are removed with `src/`; they stay in your git history.
+1. **Convert it on a branch**, at the root of your clone:
+
+   ```sh
+   git checkout -b herald-package
+   npx @frontiersh/herald@latest convert
+   ```
+
+   This deletes Herald's files (`src/`, `migrations/`, `test/`, `scripts/` and so on), writes a `package.json` that depends on the package, adds the Dependabot config and runs `npm install`. In your `wrangler.jsonc` it changes only `main`, `assets.directory` and `migrations_dir`, which now point into `node_modules/@frontiersh/herald/`. Everything else stays as it was, including comments: worker and resource names, `database_id`, `BASE_URL` and routes. If you'd changed Herald's own code, those changes go with `src/`; they stay in your git history.
+
+2. **Check it.** `npm run build` runs `herald check`, which should say your config is ready. To see which D1 migrations the first deploy will run, use `npx wrangler d1 migrations list DB --remote` (after `npx wrangler login`). D1 tracks applied migrations by file name and the package ships the same files, so only migrations newer than your last sync are listed.
+
+3. **Check your Workers Builds commands.** In the dashboard, under **Workers & Pages > *your worker* > Settings > Builds**, the build command must be `npm run build` and the deploy command `npm run deploy`. They're Herald's defaults, but if yours say `npx wrangler deploy`, change them. Otherwise new migrations won't run and `herald check` is skipped. Leave the non-production branch deploy command (`npx wrangler versions upload`) as it is.
+
+4. **Commit, push and merge**:
+
+   ```sh
+   git add -A && git commit -m "Install Herald from npm"
+   git push -u origin herald-package
+   ```
+
+   Open a pull request and merge it; Workers Builds deploys it. If you deploy from your machine instead of Workers Builds, run `npm run deploy` after merging.
 
 ### Releasing (maintainers)
 
