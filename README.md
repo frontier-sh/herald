@@ -14,6 +14,7 @@ A self-hosted changelog solution that makes it easy to track, manage, and publis
 - Categorize changes (Added, Changed, Fixed, Removed, Deprecated, Security)
 - Organize entries by product area sections (e.g. Core, Desktop, API)
 - Group entries into versioned releases
+- Manage each app's platforms (Web, Mac, iPhone & iPad, ...) and tag releases with one, so readers can filter the changelog, feed and embed by the one they use
 - Ignore internal-only changes (e.g. `tests/`) so they never reach the public changelog
 - AI-powered summarization via Cloudflare Workers AI
 - REST API + GitHub Action for CI/CD automation
@@ -281,9 +282,80 @@ curl -X POST https://herald.example.com/api/releases \
   -d '{
     "version": "1.2.0",
     "title": "January Release",
-    "summary": "Dark mode, bug fixes, and performance improvements."
+    "summary": "Dark mode, bug fixes, and performance improvements.",
+    "platform": "Mac"
   }'
 ```
+
+#### Platforms (`platform`)
+
+One app can ship several products from one repository: a web app, a Mac app,
+an iPhone app. Each app keeps a list of its platforms, managed under
+**Platforms** in the admin (add, rename, reorder, delete) or through
+`/api/platforms`. A release can name one of them, and every release the API
+returns carries `platform` (its name, or `null`) and `platform_id`.
+
+- `POST /api/releases` and `PUT /api/releases/:id` accept `platform`: the name
+  or slug of one of the app's platforms (`"iPhone & iPad"` or `"iphone-ipad"`).
+  `null` or `""` means none (on `PUT` it clears it; leaving it out keeps it).
+  A platform the app doesn't have is a `400` whose message lists the ones it
+  does, so a typo can't start a new platform.
+- `PUT` sets it on published releases too, so you can label releases published
+  before platforms existed:
+
+  ```bash
+  curl -X PUT https://herald.example.com/api/releases/42 \
+    -H "Authorization: Bearer YOUR_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"platform": "iPhone & iPad"}'
+  ```
+
+- The webhook's `release` accepts `platform` too. It is set when the webhook
+  creates the release, and fills in an existing release only when that release
+  has none.
+
+The platform belongs to the release, not the entry: one change can ship on the
+web first and then in the Mac and iPhone releases.
+
+**Managing platforms.**
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/platforms` | The app's platforms, in order, each with `release_count` and `published_count` |
+| `POST` | `/api/platforms` | Add one: `{"name": "Mac"}`, at the end, or at `"position"` (0 is first) |
+| `PUT` | `/api/platforms/:id` | Rename (`"name"`) and/or move (`"position"`) one |
+| `DELETE` | `/api/platforms/:id` | Delete one. Its releases are left with no platform, or with `?move_to=<id, name or slug>` move to another, which merges the two |
+
+A name is up to 40 characters, trimmed, with at least one letter or digit.
+Each has a slug: the name lowercased, with each run of other characters turned
+into `-` (`iPhone & iPad` → `iphone-ipad`). Slugs are unique per app, so `Mac`
+and `mac` can't both exist. Renaming a platform changes its slug, and with it
+its public URLs.
+
+```bash
+curl -X POST https://herald.example.com/api/platforms \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "iPhone & iPad"}'
+```
+
+**On the public changelog.** When two or more of an app's platforms have a
+published release, the changelog shows a row of choices above the list (All,
+then those platforms in the order you set), and each release on the All view
+gets a platform badge. With fewer than two, nothing changes. `?platform=<slug>`
+filters, and works on every public URL, at the site root and under
+`/:appSlug`:
+
+| URL | Shows |
+|-----|-------|
+| `/?platform=mac` | The changelog, Mac releases only. Older pages keep the parameter. |
+| `/feed.xml?platform=mac` | The RSS feed of Mac releases. |
+| `/embed?platform=mac` | The embeddable page, Mac releases only. |
+| `/embed.json?platform=mac` | The JSON document, Mac releases only (each release in `embed.json` carries `platform`; `nextUrl` keeps the filter). |
+
+Under a platform, entries that are in no release are left out; they show only
+under All. A slug with no published release is a `404`. The embed widget takes
+it as `data-herald-platform="mac"`.
 
 ### Webhook
 

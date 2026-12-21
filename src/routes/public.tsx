@@ -19,6 +19,7 @@ import {
   pageCacheKeyUrl,
 } from '../services/cache';
 import type { App } from '../db/schema';
+import { platformFilterRow } from '../services/platforms';
 
 import { DEFAULT_FAVICON } from '../views/components/default-favicon';
 import { PublicLayout } from '../views/layouts/public-layout';
@@ -54,9 +55,28 @@ function requestedPage(c: Context<PublicEnv>): PageCursor | null | undefined {
   return parseCursor(before) ?? undefined;
 }
 
-/** `path` with `?before=` set to `cursor`. */
-function pageHref(path: string, cursor: string): string {
-  return `${path}?before=${encodeURIComponent(cursor)}`;
+/**
+ * The platform a request filters to: null for every update, else the
+ * `?platform=` slug as given. fetchChangelogData answers a slug the app has no
+ * published release on with null, which the handlers turn into a 404, so junk
+ * values never fill the cache.
+ */
+function requestedPlatform(c: Context<PublicEnv>): string | null {
+  return c.req.query('platform') ?? null;
+}
+
+/** `path` filtered to `platform` (a slug), if any, and from `cursor`, if any. */
+function pageHref(path: string, platform: string | null, cursor: string | null = null): string {
+  const query = new URLSearchParams();
+  if (platform) query.set('platform', platform);
+  if (cursor) query.set('before', cursor);
+  const search = query.toString();
+  return search ? `${path}?${search}` : path;
+}
+
+/** Links of the platform filter row after its "All": none below two platforms. */
+function platformLinks(path: string, platforms: { label: string; slug: string }[]) {
+  return platformFilterRow(platforms).map((p) => ({ label: p.label, slug: p.slug, href: pageHref(path, p.slug) }));
 }
 
 const pub = new Hono<PublicEnv>();
@@ -156,9 +176,12 @@ const changelogPage: PublicHandler = async (c) => {
   const basePath = appBasePath(app);
   const cursor = requestedPage(c);
   if (cursor === undefined) return c.notFound();
+  const platform = requestedPlatform(c);
 
-  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution } =
-    await fetchChangelogData(c.env.DB, app.id, cursor);
+  const data = await fetchChangelogData(c.env.DB, app.id, cursor, platform);
+  if (!data) return c.notFound();
+  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution, platforms, activePlatform } =
+    data;
   const home = basePath || '/';
 
   const response = await c.html(
@@ -173,6 +196,7 @@ const changelogPage: PublicHandler = async (c) => {
       primaryColor={primaryColor}
       hideAttribution={hideAttribution}
       canonicalUrl={pageCacheKeyUrl(`${requestOrigin(c)}${home}${new URL(c.req.url).search}`)}
+      platform={activePlatform}
     >
       <Changelog
         projectName={projectName}
@@ -185,8 +209,11 @@ const changelogPage: PublicHandler = async (c) => {
         dateGrouping={dateGrouping}
         showTitle={showTitle}
         showDescription={showDescription}
-        olderHref={nextCursor ? pageHref(home, nextCursor) : null}
-        newestHref={cursor ? home : null}
+        olderHref={nextCursor ? pageHref(home, platform, nextCursor) : null}
+        newestHref={cursor ? pageHref(home, platform) : null}
+        platforms={platformLinks(home, platforms)}
+        allPlatformsHref={home}
+        activePlatform={activePlatform?.slug ?? null}
       />
     </PublicLayout>,
   );
@@ -269,9 +296,12 @@ const embedPage: PublicHandler = async (c) => {
 
   const cursor = requestedPage(c);
   if (cursor === undefined) return c.notFound();
+  const platform = requestedPlatform(c);
 
-  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription } =
-    await fetchChangelogData(c.env.DB, app.id, cursor);
+  const data = await fetchChangelogData(c.env.DB, app.id, cursor, platform);
+  if (!data) return c.notFound();
+  const { projectName, projectDescription, releases, standaloneEntries, nextCursor, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, platforms, activePlatform } =
+    data;
   const embedPath = `${basePath}/embed`;
 
   const response = await c.html(
@@ -287,8 +317,11 @@ const embedPage: PublicHandler = async (c) => {
         dateGrouping={dateGrouping}
         showTitle={showTitle}
         showDescription={showDescription}
-        olderHref={nextCursor ? pageHref(embedPath, nextCursor) : null}
-        newestHref={cursor ? embedPath : null}
+        olderHref={nextCursor ? pageHref(embedPath, platform, nextCursor) : null}
+        newestHref={cursor ? pageHref(embedPath, platform) : null}
+        platforms={platformLinks(embedPath, platforms)}
+        allPlatformsHref={embedPath}
+        activePlatform={activePlatform?.slug ?? null}
       />
     </EmbedLayout>,
   );
@@ -307,12 +340,16 @@ const embedJson: PublicHandler = async (c) => {
 
   const cursor = requestedPage(c);
   if (cursor === undefined) return c.json({ error: 'Invalid page cursor' }, 404);
+  const platform = requestedPlatform(c);
 
-  const changelog = await fetchChangelogData(c.env.DB, app.id, cursor);
+  const changelog = await fetchChangelogData(c.env.DB, app.id, cursor, platform);
+  if (!changelog) return c.json({ error: 'Unknown platform' }, 404);
 
   const url = new URL(c.req.url);
   const changelogUrl = `${url.protocol}//${url.host}${basePath}`;
-  const nextUrl = changelog.nextCursor ? pageHref(`${changelogUrl}/embed.json`, changelog.nextCursor) : null;
+  const nextUrl = changelog.nextCursor
+    ? pageHref(`${changelogUrl}/embed.json`, platform, changelog.nextCursor)
+    : null;
   // Media URLs are made absolute on the request origin (images are served at
   // the site root), so other sites embedding the JSON can load them.
   const data = buildEmbedJson(changelog, url.origin, changelogUrl, nextUrl);
@@ -334,8 +371,9 @@ const feedXml: PublicHandler = async (c) => {
   const basePath = appBasePath(app);
   if (c.req.query('before') !== undefined) return c.notFound();
 
-  const { projectName, projectDescription, releases, standaloneEntries, entryGrouping } =
-    await fetchChangelogData(c.env.DB, app.id);
+  const data = await fetchChangelogData(c.env.DB, app.id, null, requestedPlatform(c));
+  if (!data) return c.notFound();
+  const { projectName, projectDescription, releases, standaloneEntries, entryGrouping, activePlatform } = data;
 
   const url = new URL(c.req.url);
   // Item links and the channel link live under the app's base path, so the feed
@@ -343,7 +381,8 @@ const feedXml: PublicHandler = async (c) => {
   const baseUrl = `${url.protocol}//${url.host}${basePath}`;
 
   const xml = generateRSS(releases, standaloneEntries, {
-    name: projectName,
+    // A platform's feed says so, so readers can tell their subscriptions apart.
+    name: activePlatform ? `${projectName} (${activePlatform.label})` : projectName,
     description: projectDescription,
     url: baseUrl,
   }, entryGrouping);

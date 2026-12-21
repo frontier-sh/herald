@@ -18,6 +18,10 @@
 //   <div data-herald-widget data-herald-app="tiller"></div>
 //   <div data-herald-widget data-herald-app=""></div>   <!-- default app -->
 //   <script async src="https://your-herald.com/embed.js"></script>
+//
+// A widget can show one platform's releases (the slug the public page's
+// platform filter uses, e.g. `?platform=mac`):
+//   <div data-herald-widget data-herald-platform="mac"></div>
 
 import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-path';
 
@@ -123,6 +127,14 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
     '.herald-version {',
     '  font-size: 1.25rem;',
     '  font-weight: 700;',
+    '}',
+    '.herald-platform {',
+    '  font-size: 0.7rem;',
+    '  font-weight: 700;',
+    '  padding: 0.1em 0.6em;',
+    '  border: 1px solid currentColor;',
+    '  border-radius: 999px;',
+    '  color: var(--herald-text-muted);',
     '}',
     '.herald-date {',
     '  font-size: 0.8rem;',
@@ -369,6 +381,9 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
       html += '<div class="herald-release">';
       html += '<div class="herald-release-header">';
       html += '<span class="herald-version">' + esc(rel.version) + '</span>';
+      if (rel.platform) {
+        html += '<span class="herald-platform">' + esc(rel.platform) + '</span>';
+      }
       var relDate = rel.date || rel.published_at;
       if (relDate) {
         html += '<span class="herald-date">' + formatDate(relDate) + '</span>';
@@ -416,6 +431,12 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
     return html;
   }
 
+  /** `?platform=<slug>` when the widget names a platform, else ''. */
+  function platformQuery(target: HTMLElement): string {
+    var platform = target.getAttribute('data-herald-platform');
+    return platform ? '?platform=' + encodeURIComponent(platform) : '';
+  }
+
   // ─── Inline render: fetch JSON and inject DOM ───
 
   function renderInline(target: HTMLElement, basePath: string): void {
@@ -427,7 +448,7 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
     var limit = limitAttr && /^\d+$/.test(limitAttr) ? parseInt(limitAttr, 10) : undefined;
 
     var xhr = new XMLHttpRequest();
-    xhr.open('GET', heraldOrigin + basePath + '/embed.json');
+    xhr.open('GET', heraldOrigin + basePath + '/embed.json' + platformQuery(target));
     xhr.onload = function () {
       if (xhr.status === 200) {
         try {
@@ -445,7 +466,7 @@ import { embedBasePathFromPathname, embedBasePathForApp } from './embed-base-pat
 
   function createIframe(container: HTMLElement, basePath: string): HTMLIFrameElement {
     var iframe = document.createElement('iframe');
-    var embedBaseUrl = heraldOrigin + basePath + '/embed';
+    var embedBaseUrl = heraldOrigin + basePath + '/embed' + platformQuery(container);
     var limit = container.getAttribute('data-herald-limit');
     iframe.src = limit && /^\d+$/.test(limit) ? embedBaseUrl + '#limit=' + limit : embedBaseUrl;
     iframe.style.width = '100%';

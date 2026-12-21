@@ -2,6 +2,7 @@ import type { FC } from 'hono/jsx';
 import { ClientHead, ClientBody } from '../components/client-assets';
 import { DEFAULT_FAVICON } from '../components/default-favicon';
 import { themeFontsHref } from '../../services/themes';
+import { platformQuery, type PlatformChoice } from '../../services/platforms';
 
 interface PublicLayoutProps {
   children: any;
@@ -20,6 +21,8 @@ interface PublicLayoutProps {
    * don't have a request origin to hand simply render no canonical tag.
    */
   canonicalUrl?: string;
+  /** The platform the page is filtered to, whose feed the page advertises. */
+  platform?: Pick<PlatformChoice, 'label' | 'slug'> | null;
 }
 
 export const PublicLayout: FC<PublicLayoutProps> = ({
@@ -34,12 +37,14 @@ export const PublicLayout: FC<PublicLayoutProps> = ({
   primaryColor,
   hideAttribution,
   canonicalUrl,
+  platform = null,
 }) => {
   const displayName = projectName || 'Changelog';
   const pageTitle = title ? `${title} - ${displayName}` : displayName;
   const metaDescription = description || `${displayName} - Stay up to date with the latest changes.`;
   const homeHref = basePath || '/';
-  const feedHref = `${basePath}/feed.xml`;
+  const feedHref = `${basePath}/feed.xml${platformQuery(platform?.slug)}`;
+  const feedTitle = platform ? `${displayName} ${platform.label} RSS Feed` : `${displayName} RSS Feed`;
 
   return (
     <html lang="en">
@@ -66,7 +71,7 @@ export const PublicLayout: FC<PublicLayoutProps> = ({
           rel="stylesheet"
         />
         {themeFontsHref(theme) && <link href={themeFontsHref(theme)} rel="stylesheet" />}
-        <link rel="alternate" type="application/rss+xml" title={`${displayName} RSS Feed`} href={feedHref} />
+        <link rel="alternate" type="application/rss+xml" title={feedTitle} href={feedHref} />
         <link rel="icon" href={faviconUrl || DEFAULT_FAVICON} />
         <ClientHead />
       </head>

@@ -24,6 +24,7 @@ export const ReleaseCard: FC<ReleaseCardProps> = ({ release, timezone = 'UTC' })
       <div class="release-card-header">
         <span class="release-card-version">{release.version}</span>
         <div class="release-card-badges">
+          {release.platform && <span class="badge release-card-platform">{release.platform}</span>}
           <span class={`badge badge-${release.status}`}>{release.status}</span>
         </div>
       </div>

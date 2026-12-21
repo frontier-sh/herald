@@ -115,3 +115,15 @@ test('an older page is its own cache entry', async () => {
     assert.deepEqual(seen, { resolved: 1, rendered: 1 });
   });
 });
+
+test('each platform is its own cache entry, shared by tracking-tagged visits', async () => {
+  await withCache(async (cache) => {
+    await cache.put(URL_, new Response('all', { headers: { 'Cache-Control': pageCacheControl({}) } }));
+    await cache.put(`${URL_}?platform=mac`, new Response('mac', { headers: { 'Cache-Control': pageCacheControl({}) } }));
+    const { app, seen } = makeApp();
+    assert.equal(await (await app.request(`${URL_}?platform=mac&utm_source=x`, {}, {})).text(), 'mac');
+    assert.equal(await (await app.request(`${URL_}?ref=y`, {}, {})).text(), 'all');
+    assert.deepEqual(seen, { resolved: 0, rendered: 0 });
+    assert.equal(await (await app.request(`${URL_}?platform=web`, {}, {})).text(), 'rendered');
+  });
+});

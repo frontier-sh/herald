@@ -24,6 +24,17 @@ import {
   getReleaseVersionsForEntry,
 } from '../services/releases';
 import {
+  createPlatform,
+  deletePlatform,
+  getPlatform,
+  listPlatforms,
+  movePlatform,
+  platformPosition,
+  platformReleaseVersions,
+  renamePlatform,
+  type Parsed,
+} from '../services/platforms';
+import {
   getAllSettings,
   getSetting,
   setSetting,
@@ -95,6 +106,7 @@ import { EntriesList } from '../views/pages/entries-list';
 import { EntryEdit } from '../views/pages/entry-edit';
 import { ReleasesList } from '../views/pages/releases-list';
 import { ReleaseEdit } from '../views/pages/release-edit';
+import { PlatformsPage } from '../views/pages/platforms-page';
 import { AppSettingsPage } from '../views/pages/settings-page';
 import { InstanceSettingsPage } from '../views/pages/instance-settings-page';
 import { CustomisePage } from '../views/pages/customise-page';
@@ -114,6 +126,8 @@ type AdminEnv = {
     currentApp: App;
     // Every app, for the sidebar switcher.
     apps: App[];
+    // Platform slugs this request removed (see noteFormerPlatformSlug).
+    formerPlatformSlugs?: string[];
   };
 };
 
@@ -245,10 +259,29 @@ admin.use('/*', async (c, next) => {
     const status = c.res.status;
     const app = c.get('currentApp');
     if (app && ((status >= 200 && status < 400) || status === 302)) {
-      c.executionCtx.waitUntil(purgePublicCache(c.env, requestBaseUrl(c), app));
+      c.executionCtx.waitUntil(
+        purgePublicCache(c.env, requestBaseUrl(c), app, c.get('formerPlatformSlugs') ?? []),
+      );
     }
   }
 });
+
+/**
+ * Note a platform slug this request removed (a platform renamed or deleted).
+ * The purge above reads the app's platforms after the change, so it needs
+ * telling to drop that slug's filtered pages too: they must now 404.
+ */
+function noteFormerPlatformSlug(c: Context<AdminEnv>, slug: string) {
+  c.set('formerPlatformSlugs', [...(c.get('formerPlatformSlugs') ?? []), slug]);
+}
+
+/** The release form's Platform select: '' for none, else one of the app's platform ids. */
+async function platformIdFromForm(c: Context<AdminEnv>, raw: unknown): Promise<Parsed<number | null>> {
+  if (raw === undefined || raw === '') return { ok: true, value: null };
+  const id = typeof raw === 'string' && /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
+  const platform = isNaN(id) ? null : await getPlatform(c.env.DB, c.get('currentApp').id, id);
+  return platform ? { ok: true, value: platform.id } : { ok: false, error: 'That platform no longer exists' };
+}
 
 // ─── Onboarding ─────────────────────────────────────────
 
@@ -1152,11 +1185,13 @@ admin.get('/releases/new', async (c) => {
   // Fetch all entries (draft and published) that could be included
   const availableEntries = await listEntries(c.env.DB, app.id);
   const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
+  const platforms = await listPlatforms(c.env.DB, app.id);
 
   return c.html(
     <AdminLayout title="New Release" currentPath="/admin/releases" flash={flash} {...chrome(c)}>
       <ReleaseEdit
         availableEntries={availableEntries}
+        platforms={platforms}
         timezone={timezone}
         basePath={appBasePath(app)}
       />
@@ -1179,6 +1214,11 @@ admin.post('/releases', async (c) => {
     setFlash(c, 'error', 'Version is required.');
     return c.redirect('/admin/releases/new');
   }
+  const platform = await platformIdFromForm(c, body['platform_id']);
+  if (!platform.ok) {
+    setFlash(c, 'error', `${platform.error}.`);
+    return c.redirect('/admin/releases/new');
+  }
 
   try {
     const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
@@ -1191,6 +1231,7 @@ admin.post('/releases', async (c) => {
       title,
       summary,
       release_date: releaseDate,
+      platform_id: platform.value,
     });
 
     // Collect entry IDs from checkboxes and order field
@@ -1248,12 +1289,14 @@ admin.get('/releases/:id', async (c) => {
   // Fetch all entries that could be included
   const availableEntries = await listEntries(c.env.DB, app.id);
   const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
+  const platforms = await listPlatforms(c.env.DB, app.id);
 
   return c.html(
     <AdminLayout title={`Edit: ${release.version}`} currentPath="/admin/releases" flash={flash} {...chrome(c)}>
       <ReleaseEdit
         release={release}
         availableEntries={availableEntries}
+        platforms={platforms}
         timezone={timezone}
         basePath={appBasePath(app)}
       />
@@ -1282,6 +1325,11 @@ admin.post('/releases/:id', async (c) => {
     setFlash(c, 'error', 'Version is required.');
     return c.redirect(`/admin/releases/${id}`);
   }
+  const platform = await platformIdFromForm(c, body['platform_id']);
+  if (!platform.ok) {
+    setFlash(c, 'error', `${platform.error}.`);
+    return c.redirect(`/admin/releases/${id}`);
+  }
 
   try {
     const previous = await getRelease(c.env.DB, app.id, id);
@@ -1304,10 +1352,12 @@ admin.post('/releases/:id', async (c) => {
       summary: string;
       status?: ReleaseStatus;
       release_date?: string;
+      platform_id: number | null;
     } = {
       version,
       title,
       summary,
+      platform_id: platform.value,
     };
 
     if (status === 'draft') {
@@ -1382,6 +1432,116 @@ admin.post('/releases/:id/delete', async (c) => {
   return c.redirect('/admin/releases');
 });
 
+// ─── Platforms ──────────────────────────────────────────
+// The app's managed list. Releases pick one in their form; readers filter the
+// public changelog by them, in this order. Renaming or deleting one moves or
+// removes its `?platform=` URLs, so its old slug is purged too, and so are the
+// permalinks of its releases, which show its name.
+
+admin.get('/platforms', async (c) => {
+  const app = c.get('currentApp');
+  const flash = getFlash(c);
+  const platforms = await listPlatforms(c.env.DB, app.id);
+  return c.html(
+    <AdminLayout title="Platforms" currentPath="/admin/platforms" flash={flash} {...chrome(c)}>
+      <PlatformsPage platforms={platforms} basePath={appBasePath(app)} />
+    </AdminLayout>,
+  );
+});
+
+admin.post('/platforms', async (c) => {
+  const app = c.get('currentApp');
+  const body = await c.req.parseBody();
+  const created = await createPlatform(c.env.DB, app.id, body['name']);
+  if (!created.ok) {
+    setFlash(c, 'error', `${created.error}.`);
+  } else {
+    setFlash(c, 'success', `Platform "${created.value.name}" added.`);
+  }
+  return c.redirect('/admin/platforms');
+});
+
+/** The current app's platform an id path segment names, or null. */
+async function platformFromParam(c: Context<AdminEnv>) {
+  const id = parseInt(c.req.param('id') ?? '', 10);
+  if (isNaN(id)) return null;
+  return getPlatform(c.env.DB, c.get('currentApp').id, id);
+}
+
+admin.post('/platforms/:id', async (c) => {
+  const app = c.get('currentApp');
+  const existing = await platformFromParam(c);
+  if (!existing) {
+    setFlash(c, 'error', 'Platform not found.');
+    return c.redirect('/admin/platforms');
+  }
+  const body = await c.req.parseBody();
+  const renamed = await renamePlatform(c.env.DB, app.id, existing.id, body['name']);
+  if (!renamed) {
+    setFlash(c, 'error', 'Platform not found.');
+  } else if (!renamed.ok) {
+    setFlash(c, 'error', `${renamed.error}.`);
+  } else {
+    const { before, after } = renamed.value;
+    if (before.slug !== after.slug) noteFormerPlatformSlug(c, before.slug);
+    if (before.name !== after.name) {
+      const versions = await platformReleaseVersions(c.env.DB, app.id, existing.id);
+      c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, versions));
+    }
+    setFlash(c, 'success', before.name === after.name ? 'No change.' : `Renamed "${before.name}" to "${after.name}".`);
+  }
+  return c.redirect('/admin/platforms');
+});
+
+admin.post('/platforms/:id/move', async (c) => {
+  const app = c.get('currentApp');
+  const existing = await platformFromParam(c);
+  if (!existing) {
+    setFlash(c, 'error', 'Platform not found.');
+    return c.redirect('/admin/platforms');
+  }
+  const body = await c.req.parseBody();
+  const step = body['direction'] === 'up' ? -1 : 1;
+  const position = await platformPosition(c.env.DB, app.id, existing.id);
+  await movePlatform(c.env.DB, app.id, existing.id, position + step);
+  return c.redirect('/admin/platforms');
+});
+
+admin.post('/platforms/:id/delete', async (c) => {
+  const app = c.get('currentApp');
+  const existing = await platformFromParam(c);
+  if (!existing) {
+    setFlash(c, 'error', 'Platform not found.');
+    return c.redirect('/admin/platforms');
+  }
+  const body = await c.req.parseBody();
+  const rawMoveTo = (body['move_to'] as string) || '';
+  const moveTo = rawMoveTo ? await getPlatform(c.env.DB, app.id, parseInt(rawMoveTo, 10)) : null;
+  if (rawMoveTo && (!moveTo || moveTo.id === existing.id)) {
+    setFlash(c, 'error', 'Pick another platform to move its releases to.');
+    return c.redirect('/admin/platforms');
+  }
+
+  const deleted = await deletePlatform(c.env.DB, app.id, existing.id, moveTo?.id ?? null);
+  if (!deleted) {
+    setFlash(c, 'error', 'Platform not found.');
+    return c.redirect('/admin/platforms');
+  }
+  noteFormerPlatformSlug(c, deleted.platform.slug);
+  c.executionCtx.waitUntil(purgeReleasePages(c.env, requestBaseUrl(c), app, deleted.versions));
+
+  const n = deleted.versions.length;
+  const releases = `${n} release${n === 1 ? '' : 's'}`;
+  setFlash(
+    c,
+    'success',
+    moveTo
+      ? `Deleted "${existing.name}" and moved its ${releases} to "${moveTo.name}".`
+      : `Deleted "${existing.name}"${n ? `; its ${releases} now have no platform` : ''}.`,
+  );
+  return c.redirect('/admin/platforms');
+});
+
 // ─── Publish Release ────────────────────────────────────
 
 admin.post('/releases/:id/publish', async (c) => {
@@ -1446,6 +1606,8 @@ admin.get('/customise', async (c) => {
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     publish_notify_pending: 0,
+    platform_id: null,
+    platform: null,
     entries: [
       { id: 1, app_id: app.id, title: 'Dark mode support', content: 'Added full dark mode with system preference detection.', category: 'added' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },
       { id: 2, app_id: app.id, title: 'Login page not loading on mobile devices', content: 'Resolved an issue where the login form failed to render on iOS Safari.', category: 'fixed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },

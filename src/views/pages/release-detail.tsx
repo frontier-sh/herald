@@ -5,6 +5,7 @@ import {
   EntriesBySectionView,
   renderMarkdown,
 } from './changelog';
+import { PlatformBadge } from '../components/platform-badge';
 import { effectiveReleaseDate, formatInZone, toIsoUtc } from '../../services/datetime';
 
 interface ReleaseWithEntries extends Release {
@@ -42,6 +43,7 @@ export const ReleaseDetail: FC<ReleaseDetailProps> = ({
       <article class="release-detail">
         <header class="release-detail-header">
           <span class="timeline-version">{release.version}</span>
+          <PlatformBadge platform={release.platform} />
           <time class="timeline-date" datetime={toIsoUtc(releaseDate)} data-herald-date data-format="day">
             {formatInZone(releaseDate, timezone)}
           </time>

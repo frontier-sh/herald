@@ -218,6 +218,7 @@ export async function deleteApp(db: D1Database, id: number): Promise<boolean> {
       .prepare('DELETE FROM release_entries WHERE entry_id IN (SELECT id FROM entries WHERE app_id = ?)')
       .bind(id),
     db.prepare('DELETE FROM releases WHERE app_id = ?').bind(id),
+    db.prepare('DELETE FROM platforms WHERE app_id = ?').bind(id),
     db
       .prepare('DELETE FROM entry_media WHERE entry_id IN (SELECT id FROM entries WHERE app_id = ?)')
       .bind(id),

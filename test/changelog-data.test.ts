@@ -62,6 +62,8 @@ const release = (id: number, version: string, created_at: string, published_at: 
   created_at,
   updated_at: created_at,
   publish_notify_pending: 0,
+  platform_id: null,
+  platform: null,
 });
 
 const entry = (id: number, extra: Record<string, unknown> = {}) => ({
@@ -100,6 +102,7 @@ function rows(): ChangelogRows {
       { entry_id: 4, url: '/images/c.webp', alt: 'c', caption: 'c', width: null, height: null },
     ],
     order: [],
+    platforms: [],
   } as unknown as ChangelogRows;
 }
 
@@ -108,9 +111,25 @@ test('a changelog render reads D1 in one batch, whatever the release count', asy
   await fetchChangelogData(db, 1);
   assert.equal(calls.batch, 1);
   assert.equal(calls.run, 0, 'no queries outside the batch');
-  assert.equal(calls.statements, 6);
+  assert.equal(calls.statements, 7);
   // Every statement is scoped to the app (?1); the rest is the page cursor.
   for (const args of calls.binds) assert.equal(args[0], 1);
+});
+
+test('a platform page filters inside the same one batch, by its slug', async () => {
+  // The batch answers settings, then the app's platforms.
+  const { db, calls } = fakeD1([[], [{ label: 'Mac', slug: 'mac' }, { label: 'Web', slug: 'web' }]]);
+  const data = await fetchChangelogData(db, 1, null, 'mac');
+  assert.ok(data);
+  assert.equal(data.activePlatform?.label, 'Mac');
+  assert.equal(calls.run, 0, 'no queries outside the batch');
+  assert.equal(calls.batch, 1);
+  assert.equal(calls.statements, 7);
+  // The page pick is bound to the slug.
+  assert.ok(calls.binds.some((args) => args.length === 5 && args[4] === 'mac'));
+
+  // An unknown slug picks nothing, and the platforms list says it is unknown.
+  assert.equal(await fetchChangelogData(db, 1, null, 'iphone'), null);
 });
 
 test('a release permalink render reads D1 in one batch', async () => {

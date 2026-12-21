@@ -9,7 +9,7 @@
     "check": "herald check"
   },
   "dependencies": {
-    "@frontiersh/herald": "0.1.0"
+    "@frontiersh/herald": "0.2.0"
   },
   "devDependencies": {
     "wrangler": "^4.165.0"

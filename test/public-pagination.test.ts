@@ -19,6 +19,7 @@ import {
   parseItemLimit,
   type PageCursor,
 } from '../src/services/changelog-data.ts';
+import { platformFilterRow, platformSlug } from '../src/services/platforms.ts';
 import { effectiveEntryDate, effectiveReleaseDate, parseStoredDate } from '../src/services/datetime.ts';
 import { createD1 } from './support/worker-env.ts';
 
@@ -44,17 +45,32 @@ function addEntry(sql: Sql, o: { id?: number; app?: number; status?: string; cre
   return id;
 }
 
+/** The app's platform with this name, added at the end of its list on first use. */
+function platformIdFor(sql: Sql, app: number, name: string): number {
+  const slug = platformSlug(name);
+  const found = sql.prepare('SELECT id FROM platforms WHERE app_id = ? AND slug = ?').get(app, slug) as { id: number } | undefined;
+  if (found) return found.id;
+  const row = sql
+    .prepare(
+      `INSERT INTO platforms (app_id, name, slug, sort_order)
+       VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM platforms WHERE app_id = ?)) RETURNING id`,
+    )
+    .get(app, name, slug, app) as { id: number };
+  return row.id;
+}
+
 function addRelease(
   sql: Sql,
-  o: { id?: number; app?: number; status?: string; created?: string; date?: string | null; entries?: number[] } = {},
+  o: { id?: number; app?: number; status?: string; created?: string; date?: string | null; entries?: number[]; platform?: string | null } = {},
 ): number {
   const id = o.id ?? nextId++;
+  const platformId = o.platform ? platformIdFor(sql, o.app ?? 1, o.platform) : null;
   sql
     .prepare(
-      `INSERT INTO releases (id, app_id, version, status, created_at, published_at, release_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO releases (id, app_id, version, status, created_at, published_at, release_date, platform_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, o.app ?? 1, `v${id}`, o.status ?? 'published', o.created ?? '2026-01-01 00:00:00', null, o.date ?? null);
+    .run(id, o.app ?? 1, `v${id}`, o.status ?? 'published', o.created ?? '2026-01-01 00:00:00', null, o.date ?? null, platformId);
   (o.entries ?? []).forEach((entryId, i) =>
     sql.prepare('INSERT INTO release_entries (release_id, entry_id, sort_order) VALUES (?, ?, ?)').run(id, entryId, i),
   );
@@ -394,4 +410,127 @@ test('releases and entries sharing an id and a date, and undated updates, page i
     pages.forEach((page, i) => assert.deepEqual(page.sort(), want.slice(i * size, (i + 1) * size).sort(), `size ${size}: page ${i + 1}`));
     assert.equal(pages.length, Math.ceil(want.length / size));
   }
+});
+
+// ─── Platforms ──────────────────────────────────────────
+
+/** Follow `nextCursor` through one platform's pages, collecting every page. */
+async function walkPlatform(db: D1Database, platform: string) {
+  const pages: string[][] = [];
+  let cursor: PageCursor | null = null;
+  for (let guard = 0; guard < 1000; guard++) {
+    const page = await fetchChangelogData(db, 1, cursor, platform);
+    assert.ok(page, `platform ${platform} is known`);
+    pages.push(keysOf(page));
+    if (!page.nextCursor) return pages;
+    cursor = parseCursor(page.nextCursor);
+  }
+  throw new Error('pages never ended');
+}
+
+test('the platform filter row appears only with two or more platforms', async () => {
+  const { db, sql } = setup();
+  addEntry(sql, { date: day(1) });
+  addRelease(sql, { date: day(2) });
+  assert.deepEqual((await shown(db)).data.platforms, []);
+  assert.deepEqual(platformFilterRow((await shown(db)).data.platforms), [], 'no platforms, no row');
+
+  addRelease(sql, { date: day(3), platform: 'Mac' });
+  // Drafts and other apps don't count.
+  addRelease(sql, { date: day(4), platform: 'Web', status: 'draft' });
+  addRelease(sql, { app: 2, date: day(4), platform: 'Web' });
+  const one = (await shown(db)).data.platforms;
+  assert.deepEqual(one.map((p) => p.slug), ['mac']);
+  assert.deepEqual(platformFilterRow(one), [], 'one platform, no row');
+
+  addRelease(sql, { date: day(5), platform: 'iPhone & iPad' });
+  const two = platformFilterRow((await shown(db)).data.platforms);
+  assert.deepEqual(two.map((p) => [p.label, p.slug]), [['Mac', 'mac'], ['iPhone & iPad', 'iphone-ipad']]);
+});
+
+test('the filter row follows the managed order, whatever order releases came in', async () => {
+  const { db, sql } = setup();
+  // Added in this order, so this is their managed order.
+  for (const name of ['Web', 'Mac', 'Worker', 'Linux']) platformIdFor(sql, 1, name);
+  addRelease(sql, { date: day(1), platform: 'Worker' });
+  addRelease(sql, { date: day(2), platform: 'Mac' });
+  addRelease(sql, { date: day(4), platform: 'Web' });
+  // Linux has only a draft, so readers aren't offered it.
+  addRelease(sql, { date: day(6), platform: 'Linux', status: 'draft' });
+  assert.deepEqual((await shown(db)).data.platforms.map((p) => p.label), ['Web', 'Mac', 'Worker']);
+
+  // Reordered in the admin: Worker first.
+  sql.exec("UPDATE platforms SET sort_order = CASE slug WHEN 'worker' THEN 0 WHEN 'web' THEN 1 WHEN 'mac' THEN 2 ELSE 3 END");
+  assert.deepEqual((await shown(db)).data.platforms.map((p) => p.label), ['Worker', 'Web', 'Mac']);
+
+  // Renamed: the label and slug follow.
+  sql.exec("UPDATE platforms SET name = 'macOS', slug = 'macos' WHERE slug = 'mac'");
+  assert.equal(await fetchChangelogData(db, 1, null, 'mac'), null, 'the old slug is gone');
+  const macos = await fetchChangelogData(db, 1, null, 'macos');
+  assert.equal(macos?.activePlatform?.label, 'macOS');
+  assert.equal(macos?.releases[0].platform, 'macOS');
+});
+
+test('a platform filter pages through only that platform, with full pages, across interleaved releases', async () => {
+  const { db, sql } = setup();
+  const names = ['Web', 'Mac', 'iPhone & iPad', 'Worker'];
+  const byPlatform = new Map<string, string[]>();
+  // 60 releases cycling unevenly through the platforms, some sharing a date,
+  // with standalone entries in between.
+  for (let i = 0; i < 60; i++) {
+    const platform = names[(i * 7) % 5 === 0 ? 1 : i % names.length];
+    const id = addRelease(sql, { date: `2026-03-${String(1 + Math.floor(i / 3)).padStart(2, '0')} 12:00:00`, platform, entries: [addEntry(sql)] });
+    const list = byPlatform.get(platform) ?? [];
+    list.push(`r${id}`);
+    byPlatform.set(platform, list);
+    if (i % 4 === 0) addEntry(sql, { date: `2026-03-${String(1 + Math.floor(i / 3)).padStart(2, '0')} 08:00:00` });
+  }
+  addRelease(sql, { date: day(28), platform: 'Mac', status: 'draft' });
+  addRelease(sql, { date: day(28), platform: 'Mac', app: 2 });
+
+  const everything = await publicOrder(db, sql);
+  for (const size of [1, 4, 7]) {
+    setLimit(sql, String(size));
+    for (const [label, ids] of byPlatform) {
+      const slug = label === 'iPhone & iPad' ? 'iphone-ipad' : label.toLowerCase();
+      // This platform's releases, in public order.
+      const want = everything.filter((k) => ids.includes(k));
+      const pages = await walkPlatform(db, slug);
+      assert.equal(pages.length, Math.ceil(want.length / size), `${slug} size ${size}: page count`);
+      pages.forEach((page, i) => {
+        assert.deepEqual(page.sort(), want.slice(i * size, (i + 1) * size).sort(), `${slug} size ${size}: page ${i + 1}`);
+      });
+    }
+  }
+});
+
+test('under a platform, standalone entries are hidden; under All they show', async () => {
+  const { db, sql } = setup();
+  const loose = addEntry(sql, { date: day(5) });
+  const inRelease = addEntry(sql);
+  const mac = addRelease(sql, { date: day(4), platform: 'Mac', entries: [inRelease] });
+  addRelease(sql, { date: day(3), platform: 'Web' });
+  const all = await fetchChangelogData(db, 1);
+  assert.deepEqual(all.standaloneEntries.map((e) => e.id), [loose]);
+  assert.equal(all.activePlatform, null);
+  const filtered = await fetchChangelogData(db, 1, null, 'mac');
+  assert.ok(filtered);
+  assert.deepEqual(filtered.standaloneEntries, []);
+  assert.deepEqual(filtered.releases.map((r) => r.id), [mac]);
+  assert.deepEqual(filtered.releases[0].entries.map((e) => e.id), [inRelease]);
+  assert.equal(filtered.activePlatform?.label, 'Mac');
+  // The page still knows every platform, for the filter row.
+  assert.deepEqual(filtered.platforms.map((p) => p.slug), ['mac', 'web']);
+});
+
+test('an unknown platform is null (a 404), and so is one with only drafts or in another app', async () => {
+  const { db, sql } = setup();
+  addRelease(sql, { date: day(1), platform: 'Mac' });
+  addRelease(sql, { date: day(2), platform: 'Web', status: 'draft' });
+  addRelease(sql, { app: 2, date: day(2), platform: 'Worker' });
+  for (const junk of ['nope', 'web', 'worker', 'Mac', '', 'mac-', "mac' OR 1=1"]) {
+    assert.equal(await fetchChangelogData(db, 1, null, junk), null, JSON.stringify(junk));
+  }
+  assert.ok(await fetchChangelogData(db, 1, null, 'mac'));
+  assert.ok(await fetchChangelogData(db, 2, null, 'worker'));
 });
