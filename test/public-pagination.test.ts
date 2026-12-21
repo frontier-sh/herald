@@ -19,7 +19,7 @@ import {
   parseItemLimit,
   type PageCursor,
 } from '../src/services/changelog-data.ts';
-import { platformFilterRow } from '../src/services/platforms.ts';
+import { platformFilterRow, platformSlug } from '../src/services/platforms.ts';
 import { effectiveEntryDate, effectiveReleaseDate, parseStoredDate } from '../src/services/datetime.ts';
 import { createD1 } from './support/worker-env.ts';
 
@@ -45,17 +45,32 @@ function addEntry(sql: Sql, o: { id?: number; app?: number; status?: string; cre
   return id;
 }
 
+/** The app's platform with this name, added at the end of its list on first use. */
+function platformIdFor(sql: Sql, app: number, name: string): number {
+  const slug = platformSlug(name);
+  const found = sql.prepare('SELECT id FROM platforms WHERE app_id = ? AND slug = ?').get(app, slug) as { id: number } | undefined;
+  if (found) return found.id;
+  const row = sql
+    .prepare(
+      `INSERT INTO platforms (app_id, name, slug, sort_order)
+       VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM platforms WHERE app_id = ?)) RETURNING id`,
+    )
+    .get(app, name, slug, app) as { id: number };
+  return row.id;
+}
+
 function addRelease(
   sql: Sql,
   o: { id?: number; app?: number; status?: string; created?: string; date?: string | null; entries?: number[]; platform?: string | null } = {},
 ): number {
   const id = o.id ?? nextId++;
+  const platformId = o.platform ? platformIdFor(sql, o.app ?? 1, o.platform) : null;
   sql
     .prepare(
-      `INSERT INTO releases (id, app_id, version, status, created_at, published_at, release_date, platform)
+      `INSERT INTO releases (id, app_id, version, status, created_at, published_at, release_date, platform_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, o.app ?? 1, `v${id}`, o.status ?? 'published', o.created ?? '2026-01-01 00:00:00', null, o.date ?? null, o.platform ?? null);
+    .run(id, o.app ?? 1, `v${id}`, o.status ?? 'published', o.created ?? '2026-01-01 00:00:00', null, o.date ?? null, platformId);
   (o.entries ?? []).forEach((entryId, i) =>
     sql.prepare('INSERT INTO release_entries (release_id, entry_id, sort_order) VALUES (?, ?, ?)').run(id, entryId, i),
   );
@@ -430,23 +445,30 @@ test('the platform filter row appears only with two or more platforms', async ()
 
   addRelease(sql, { date: day(5), platform: 'iPhone & iPad' });
   const two = platformFilterRow((await shown(db)).data.platforms);
-  assert.deepEqual(two.map((p) => [p.label, p.slug]), [['iPhone & iPad', 'iphone-ipad'], ['Mac', 'mac']]);
+  assert.deepEqual(two.map((p) => [p.label, p.slug]), [['Mac', 'mac'], ['iPhone & iPad', 'iphone-ipad']]);
 });
 
-test('platforms are ordered by their newest published release, labels sharing a slug merged', async () => {
+test('the filter row follows the managed order, whatever order releases came in', async () => {
   const { db, sql } = setup();
-  addRelease(sql, { date: day(1), platform: 'Web' });
-  addRelease(sql, { date: day(2), platform: 'mac' });
-  addRelease(sql, { date: day(3), platform: 'Worker' });
-  addRelease(sql, { date: day(4), platform: 'Mac' });
-  addRelease(sql, { date: day(6), platform: 'Web', status: 'draft' });
-  const { platforms } = (await shown(db)).data;
-  // Mac's newest release (03-04) is newest; it is named as that release names it.
-  assert.deepEqual(platforms.map((p) => p.label), ['Mac', 'Worker', 'Web']);
-  assert.deepEqual(platforms[0].labels.sort(), ['Mac', 'mac']);
-  // Either spelling is found under the one slug.
-  const mac = await fetchChangelogData(db, 1, null, 'mac');
-  assert.equal(mac?.releases.length, 2);
+  // Added in this order, so this is their managed order.
+  for (const name of ['Web', 'Mac', 'Worker', 'Linux']) platformIdFor(sql, 1, name);
+  addRelease(sql, { date: day(1), platform: 'Worker' });
+  addRelease(sql, { date: day(2), platform: 'Mac' });
+  addRelease(sql, { date: day(4), platform: 'Web' });
+  // Linux has only a draft, so readers aren't offered it.
+  addRelease(sql, { date: day(6), platform: 'Linux', status: 'draft' });
+  assert.deepEqual((await shown(db)).data.platforms.map((p) => p.label), ['Web', 'Mac', 'Worker']);
+
+  // Reordered in the admin: Worker first.
+  sql.exec("UPDATE platforms SET sort_order = CASE slug WHEN 'worker' THEN 0 WHEN 'web' THEN 1 WHEN 'mac' THEN 2 ELSE 3 END");
+  assert.deepEqual((await shown(db)).data.platforms.map((p) => p.label), ['Worker', 'Web', 'Mac']);
+
+  // Renamed: the label and slug follow.
+  sql.exec("UPDATE platforms SET name = 'macOS', slug = 'macos' WHERE slug = 'mac'");
+  assert.equal(await fetchChangelogData(db, 1, null, 'mac'), null, 'the old slug is gone');
+  const macos = await fetchChangelogData(db, 1, null, 'macos');
+  assert.equal(macos?.activePlatform?.label, 'macOS');
+  assert.equal(macos?.releases[0].platform, 'macOS');
 });
 
 test('a platform filter pages through only that platform, with full pages, across interleaved releases', async () => {

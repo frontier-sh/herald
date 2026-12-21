@@ -252,7 +252,7 @@ test("a platform's first page is purged, so it keeps the long lifetime; its olde
 });
 
 test('public page URLs add each platform\'s first pages, once per slug', () => {
-  const urls = publicPageUrls('https://x.test', makeApp('rivets', false, 2), ['Mac', 'mac', null, 'iPhone & iPad']);
+  const urls = publicPageUrls('https://x.test', makeApp('rivets', false, 2), ['mac', 'mac', '', 'iphone-ipad']);
   assert.deepEqual(urls, [
     'https://x.test/rivets',
     'https://x.test/rivets/embed',
@@ -267,17 +267,19 @@ test('public page URLs add each platform\'s first pages, once per slug', () => {
     'https://x.test/rivets/embed.json?platform=iphone-ipad',
     'https://x.test/rivets/feed.xml?platform=iphone-ipad',
   ]);
-  const root = publicPageUrls('https://x.test', makeApp('default', true), ['Web']);
+  const root = publicPageUrls('https://x.test', makeApp('default', true), ['web']);
   assert.ok(root.includes('https://x.test/?platform=web'));
 });
 
-test("purging an app drops the filtered pages of each of its platforms, and of one just removed", async () => {
+test("purging an app drops the filtered pages of each of its platforms, used or not, and of one just removed", async () => {
   await withRuntime(async (cache, calls) => {
     const d1 = createD1();
-    d1.sqlite.exec(`INSERT INTO releases (app_id, version, status, platform) VALUES
-      (1, 'a', 'published', 'Mac'), (1, 'b', 'draft', 'Web'), (1, 'c', 'published', NULL)`);
     d1.sqlite.exec("INSERT INTO apps (id, slug, name, is_default) VALUES (2, 'other', 'Other', 0)");
-    d1.sqlite.exec("INSERT INTO releases (app_id, version, status, platform) VALUES (2, 'd', 'published', 'Worker')");
+    // Web has only a draft now, but may still have a cached page from before.
+    d1.sqlite.exec(`INSERT INTO platforms (id, app_id, name, slug) VALUES
+      (1, 1, 'Mac', 'mac'), (2, 1, 'Web', 'web'), (3, 2, 'Worker', 'worker')`);
+    d1.sqlite.exec(`INSERT INTO releases (app_id, version, status, platform_id) VALUES
+      (1, 'a', 'published', 1), (1, 'b', 'draft', 2), (1, 'c', 'published', NULL), (2, 'd', 'published', 3)`);
     const env = { ...SECRETS, DB: d1 as unknown as D1Database };
     const base = 'https://changelog.example.com';
 
@@ -285,7 +287,8 @@ test("purging an app drops the filtered pages of each of its platforms, and of o
     for (const url of [`${base}/?platform=mac&utm_source=x`, `${base}/feed.xml?platform=web`, `${base}/embed.json?platform=ios`]) {
       await cachePage(new Request(url), new Response('page', { headers: { 'Cache-Control': pageCacheControl(env) } }));
     }
-    await purgePublicCache(env, base, makeApp('default', true), ['iOS']);
+    // iOS was just renamed or deleted: no platform has its slug any more.
+    await purgePublicCache(env, base, makeApp('default', true), ['ios']);
 
     assert.equal(cache.store.size, 0, 'every filtered copy is gone');
     const files = calls.flatMap((c) => JSON.parse(String(c.init.body)).files as string[]);

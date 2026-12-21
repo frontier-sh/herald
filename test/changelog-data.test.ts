@@ -62,6 +62,7 @@ const release = (id: number, version: string, created_at: string, published_at: 
   created_at,
   updated_at: created_at,
   publish_notify_pending: 0,
+  platform_id: null,
   platform: null,
 });
 
@@ -115,28 +116,20 @@ test('a changelog render reads D1 in one batch, whatever the release count', asy
   for (const args of calls.binds) assert.equal(args[0], 1);
 });
 
-test('a platform page reads its labels first, then filters inside the one batch', async () => {
-  const { db, calls } = fakeD1([]);
-  const platformRows = [
-    { platform: 'Mac', latest: '2026-03-02 00:00:00', latest_id: 4 },
-    { platform: 'mac', latest: '2026-03-01 00:00:00', latest_id: 2 },
-    { platform: 'Web', latest: '2026-03-03 00:00:00', latest_id: 5 },
-  ];
-  // The label lookup runs outside the batch: one small indexed query.
-  (db as any).prepare = ((prepare) => (sql: string) => {
-    const s = prepare(sql);
-    return { ...s, bind: (...args: unknown[]) => ({ ...s.bind(...args), all: async () => { calls.run++; return { results: platformRows }; } }) };
-  })((db as any).prepare);
+test('a platform page filters inside the same one batch, by its slug', async () => {
+  // The batch answers settings, then the app's platforms.
+  const { db, calls } = fakeD1([[], [{ label: 'Mac', slug: 'mac' }, { label: 'Web', slug: 'web' }]]);
   const data = await fetchChangelogData(db, 1, null, 'mac');
   assert.ok(data);
-  assert.equal(calls.run, 1);
+  assert.equal(data.activePlatform?.label, 'Mac');
+  assert.equal(calls.run, 0, 'no queries outside the batch');
   assert.equal(calls.batch, 1);
-  // The page pick is bound to both labels that make the `mac` slug.
-  assert.ok(calls.binds.some((args) => args.length === 6 && args.includes('Mac') && args.includes('mac')));
+  assert.equal(calls.statements, 7);
+  // The page pick is bound to the slug.
+  assert.ok(calls.binds.some((args) => args.length === 5 && args[4] === 'mac'));
 
-  calls.batch = 0;
+  // An unknown slug picks nothing, and the platforms list says it is unknown.
   assert.equal(await fetchChangelogData(db, 1, null, 'iphone'), null);
-  assert.equal(calls.batch, 0, 'an unknown platform costs no render');
 });
 
 test('a release permalink render reads D1 in one batch', async () => {

@@ -110,8 +110,11 @@ export interface Release {
   // deferred until its entries finish AI rewriting (so titles are post-AI). The
   // queue worker sends the message and clears this flag. See migration 0011.
   publish_notify_pending: number;
-  // The platform the release shipped on (`Mac`, `iPhone & iPad`), as typed, or
-  // null. URLs use platformSlug() of it. See migration 0015.
+  // The platform (one of the app's `platforms`) the release shipped on, or
+  // null. See migration 0015.
+  platform_id: number | null;
+  // That platform's name (`Mac`, `iPhone & iPad`), joined in by every release
+  // read (see RELEASE_SELECT in services/releases.ts); not a column.
   platform: string | null;
 }
 

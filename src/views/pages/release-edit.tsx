@@ -3,7 +3,7 @@ import type { Release, EntryWithSection, Category } from '../../db/schema';
 import { CATEGORIES } from '../../db/schema';
 import { CategoryBadge } from '../components/category-badge';
 import { effectiveReleaseDate, toDatetimeLocalValue } from '../../services/datetime';
-import { MAX_PLATFORM_LENGTH } from '../../services/platforms';
+import type { Platform } from '../../services/platforms';
 
 interface ReleaseEditProps {
   release?: Release & { entries: EntryWithSection[] };
@@ -12,8 +12,8 @@ interface ReleaseEditProps {
   timezone?: string;
   /** URL prefix of the current app: '' for the default app, else '/slug'. */
   basePath?: string;
-  /** Platform labels the app's releases already use, most recent first. */
-  platformSuggestions?: string[];
+  /** The app's platforms, in their managed order. */
+  platforms?: Pick<Platform, 'id' | 'name'>[];
 }
 
 export const ReleaseEdit: FC<ReleaseEditProps> = ({
@@ -21,7 +21,7 @@ export const ReleaseEdit: FC<ReleaseEditProps> = ({
   availableEntries = [],
   timezone = 'UTC',
   basePath = '',
-  platformSuggestions = [],
+  platforms = [],
 }) => {
   const isEditing = !!release;
   const pageTitle = isEditing ? 'Edit Release' : 'New Release';
@@ -168,29 +168,23 @@ export const ReleaseEdit: FC<ReleaseEditProps> = ({
             </p>
           </div>
           <div class="form-group form-group-half">
-            <label for="platform" class="form-label">
+            <label for="platform_id" class="form-label">
               Platform
             </label>
-            <input
-              type="text"
-              id="platform"
-              name="platform"
-              class="form-input"
-              maxlength={MAX_PLATFORM_LENGTH}
-              placeholder="e.g. Web, Mac, iPhone & iPad"
-              autocomplete="off"
-              list="platform-suggestions"
-              value={release?.platform ?? ''}
-            />
-            {/* Existing labels, so a release joins its platform rather than
-                starting a near-duplicate one. */}
-            <datalist id="platform-suggestions">
-              {platformSuggestions.map((label) => (
-                <option value={label} />
+            <select id="platform_id" name="platform_id" class="form-select">
+              <option value="" selected={!release?.platform_id}>
+                None
+              </option>
+              {platforms.map((p) => (
+                <option value={String(p.id)} selected={release?.platform_id === p.id}>
+                  {p.name}
+                </option>
               ))}
-            </datalist>
+            </select>
             <p class="form-hint">
-              Optional. With two or more platforms, readers can filter your public changelog by platform.
+              {platforms.length === 0 ? 'No platforms yet. ' : 'Optional. '}
+              <a href="/admin/platforms">Manage platforms</a>. With two or more in use, readers can filter your
+              public changelog by platform.
             </p>
           </div>
         </div>

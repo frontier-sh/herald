@@ -1,6 +1,13 @@
 import type { Release, ReleaseStatus, EntryWithSection } from '../db/schema';
 import { attachMedia } from './media';
 
+/**
+ * Every release read selects this: the row plus its platform's name as
+ * `platform`, so callers and API responses see the name, not just the id.
+ */
+export const RELEASE_SELECT = `r.*, p.name AS platform`;
+export const RELEASE_FROM = `releases r LEFT JOIN platforms p ON p.id = r.platform_id AND p.app_id = r.app_id`;
+
 export interface ListReleasesFilters {
   status?: ReleaseStatus;
 }
@@ -11,8 +18,8 @@ export interface CreateReleaseData {
   summary?: string;
   /** Editable release date (canonical UTC string). */
   release_date?: string;
-  /** Platform label, already validated by parsePlatformInput. */
-  platform?: string | null;
+  /** One of the app's platforms (see resolvePlatformInput), or null. */
+  platform_id?: number | null;
 }
 
 export interface UpdateReleaseData {
@@ -22,8 +29,8 @@ export interface UpdateReleaseData {
   status?: ReleaseStatus;
   /** Editable release date (canonical UTC string). */
   release_date?: string;
-  /** Platform label, already validated by parsePlatformInput; null clears it. */
-  platform?: string | null;
+  /** One of the app's platforms (see resolvePlatformInput); null clears it. */
+  platform_id?: number | null;
 }
 
 export interface ReleaseWithEntries extends Release {
@@ -45,9 +52,9 @@ export async function listReleases(
   }
 
   let sql = `
-    SELECT r.*,
+    SELECT ${RELEASE_SELECT},
       (SELECT COUNT(*) FROM release_entries re WHERE re.release_id = r.id) AS entry_count
-    FROM releases r`;
+    FROM ${RELEASE_FROM}`;
 
   sql += ' WHERE ' + conditions.join(' AND ');
   sql += ' ORDER BY r.created_at DESC';
@@ -66,7 +73,7 @@ export async function getReleaseByVersion(
   version: string,
 ): Promise<Release | null> {
   const result = await db
-    .prepare('SELECT * FROM releases WHERE app_id = ? AND version = ?')
+    .prepare(`SELECT ${RELEASE_SELECT} FROM ${RELEASE_FROM} WHERE r.app_id = ? AND r.version = ?`)
     .bind(appId, version)
     .first<Release>();
   return result ?? null;
@@ -135,7 +142,7 @@ export async function getRelease(
   id: number,
 ): Promise<ReleaseWithEntries | null> {
   const release = await db
-    .prepare('SELECT * FROM releases WHERE id = ? AND app_id = ?')
+    .prepare(`SELECT ${RELEASE_SELECT} FROM ${RELEASE_FROM} WHERE r.id = ? AND r.app_id = ?`)
     .bind(id, appId)
     .first<Release>();
 
@@ -160,13 +167,17 @@ export async function createRelease(
   appId: number,
   data: CreateReleaseData,
 ): Promise<Release> {
-  const result = await db
+  const inserted = await db
     .prepare(
-      `INSERT INTO releases (app_id, version, title, summary, release_date, platform)
+      `INSERT INTO releases (app_id, version, title, summary, release_date, platform_id)
        VALUES (?, ?, ?, ?, datetime(?), ?)
-       RETURNING *`,
+       RETURNING id`,
     )
-    .bind(appId, data.version, data.title ?? '', data.summary ?? '', data.release_date ?? null, data.platform ?? null)
+    .bind(appId, data.version, data.title ?? '', data.summary ?? '', data.release_date ?? null, data.platform_id ?? null)
+    .first<{ id: number }>();
+  const result = await db
+    .prepare(`SELECT ${RELEASE_SELECT} FROM ${RELEASE_FROM} WHERE r.id = ?`)
+    .bind(inserted!.id)
     .first<Release>();
   return result!;
 }
@@ -190,7 +201,7 @@ export async function updateRelease(
   const fields: string[] = [];
   const params: unknown[] = [];
 
-  const allowedFields = ['version', 'title', 'summary', 'status', 'release_date', 'platform'] as const;
+  const allowedFields = ['version', 'title', 'summary', 'status', 'release_date', 'platform_id'] as const;
 
   for (const field of allowedFields) {
     if (field in data) {
@@ -237,24 +248,6 @@ export async function updateRelease(
   }
 
   return getRelease(db, appId, id);
-}
-
-/**
- * Every platform label the app's releases use, drafts included, most recently
- * used first: the admin editor's suggestions, so people pick an existing
- * label rather than type a near-duplicate.
- */
-export async function listPlatformLabels(db: D1Database, appId: number): Promise<string[]> {
-  const result = await db
-    .prepare(
-      `SELECT platform FROM releases
-       WHERE app_id = ? AND platform IS NOT NULL
-       GROUP BY platform
-       ORDER BY MAX(COALESCE(release_date, published_at, created_at)) DESC, platform`,
-    )
-    .bind(appId)
-    .all<{ platform: string }>();
-  return result.results.map((r) => r.platform);
 }
 
 export async function deleteRelease(

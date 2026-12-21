@@ -4,7 +4,8 @@
 import type { EntryMedia, EntryWithSection, Release } from '../db/schema';
 import type { ReleaseWithEntries } from './releases';
 import { resolveThemeId } from './themes';
-import { platformChoices, type PlatformChoice, type PlatformRow } from './platforms';
+import type { PlatformChoice } from './platforms';
+import { RELEASE_FROM, RELEASE_SELECT } from './releases';
 
 export type { ReleaseWithEntries };
 
@@ -131,20 +132,20 @@ const AFTER_CURSOR = (shownAt: string, id: string, kind: string) =>
 const ORDER = `COALESCE(shown_at, '') DESC, id DESC, kind DESC`;
 
 /**
- * The page pick, unfiltered (`platformLabels` 0) or filtered to releases whose
- * platform is one of `platformLabels` labels, bound as ?5 onwards (labels that
- * share a slug, see platformChoices). Filtering happens here, inside the walk,
+ * The page pick, unfiltered or (`filtered`) limited to releases on the
+ * platform whose slug is bound as ?5. Filtering happens here, inside the walk,
  * so a filtered page is still `limit` updates long and its cursor still points
  * at the right next page. Under a platform, standalone entries belong to no
  * release and so to no platform: the entry walks are switched off.
  *
- * With one label (the usual case) the release walks run over
- * idx_releases_platform_order from migration 0015 instead of 0014's index.
+ * Filtered, the release walks run over idx_releases_platform_order from
+ * migration 0015 instead of 0014's index. An unknown slug matches no platform
+ * and so picks nothing.
  */
-function pickedSql(platformLabels: number): string {
-  const filtered = platformLabels > 0;
-  const placeholders = Array.from({ length: platformLabels }, (_, i) => `?${i + 5}`).join(', ');
-  const releaseFilter = filtered ? `AND platform IN (${placeholders})` : '';
+function pickedSql(filtered: boolean): string {
+  const releaseFilter = filtered
+    ? 'AND platform_id = (SELECT id FROM platforms WHERE app_id = ?1 AND slug = ?5)'
+    : '';
   const entryFilter = filtered ? 'AND 0' : '';
   return `
   release_candidates AS (
@@ -200,22 +201,15 @@ function pickedSql(platformLabels: number): string {
 }
 
 /**
- * Each platform label of the app's published releases, with its newest
- * release (see platformChoices). Runs over idx_releases_platform_order alone.
+ * The app's platforms that have a published release, in their managed order:
+ * the public filter row. Each EXISTS is one probe of idx_releases_platform_order.
  */
 const PLATFORM_ROWS_SQL = `
-  SELECT platform, MAX(shown_at) AS latest, MAX(id) AS latest_id
-  FROM (
-    SELECT platform, ${RELEASE_SHOWN_AT} AS shown_at, id
-    FROM releases
-    WHERE app_id = ?1 AND status = 'published' AND platform IS NOT NULL)
-  GROUP BY platform`;
-
-/** The platforms of an app's published releases, newest first. */
-export async function readPlatformChoices(db: D1Database, appId: number): Promise<PlatformChoice[]> {
-  const rows = await db.prepare(PLATFORM_ROWS_SQL).bind(appId).all<PlatformRow>();
-  return platformChoices(rows.results);
-}
+  SELECT p.name AS label, p.slug
+  FROM platforms p
+  WHERE p.app_id = ?1 AND EXISTS (
+    SELECT 1 FROM releases r WHERE r.app_id = ?1 AND r.status = 'published' AND r.platform_id = p.id)
+  ORDER BY p.sort_order, p.id`;
 
 /** The rows one changelog render needs, as read from D1. */
 export interface ChangelogRows {
@@ -230,8 +224,8 @@ export interface ChangelogRows {
   media: MediaRow[];
   /** The page in public order, plus the first update of the next page if any. */
   order: { kind: 'release' | 'entry'; id: number; shown_at: string | null }[];
-  /** Each platform label of the app's published releases (see platformChoices). */
-  platforms: PlatformRow[];
+  /** The app's platforms that have a published release, in their managed order. */
+  platforms: PlatformChoice[];
 }
 
 /**
@@ -246,19 +240,19 @@ export async function readChangelogRows(
   db: D1Database,
   appId: number,
   cursor: PageCursor | null = null,
-  platformLabels: string[] = [],
+  platform: string | null = null,
 ): Promise<ChangelogRows> {
   const { shownAt, kind, id } = cursor ?? FIRST_PAGE;
-  const binds = [appId, shownAt, kind, id, ...platformLabels] as const;
-  const PICKED = pickedSql(platformLabels.length);
+  const binds = platform === null ? [appId, shownAt, kind, id] : [appId, shownAt, kind, id, platform];
+  const PICKED = pickedSql(platform !== null);
   const [settings, platforms, releases, releaseEntries, standaloneEntries, media, order] = await db.batch<any>([
     db.prepare('SELECT key, value FROM app_settings WHERE app_id = ?1').bind(appId),
     db.prepare(PLATFORM_ROWS_SQL).bind(appId),
     db
       .prepare(
         `WITH ${PICKED}
-         SELECT * FROM releases WHERE id IN (SELECT id FROM picked_releases)
-         ORDER BY created_at DESC, id DESC`,
+         SELECT ${RELEASE_SELECT} FROM ${RELEASE_FROM} WHERE r.id IN (SELECT id FROM picked_releases)
+         ORDER BY r.created_at DESC, r.id DESC`,
       )
       .bind(...binds),
     // Same rows and order as getRelease, for every picked release at once.
@@ -386,7 +380,7 @@ export function assembleChangelog(rows: ChangelogRows, platform: string | null =
 
   // Every platform of the app, for the filter row (shown from two up) and
   // the one this page is filtered to.
-  const platforms = platformChoices(rows.platforms ?? []);
+  const platforms = rows.platforms ?? [];
   const activePlatform = platform ? platforms.find((p) => p.slug === platform) ?? null : null;
 
   return { platforms, activePlatform, projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
@@ -397,14 +391,8 @@ export type ChangelogData = ReturnType<typeof assembleChangelog>;
 /**
  * One page of an app's public changelog: the first, or the one after `cursor`,
  * of every update or (`platform`, a slug) of one platform's releases. Null
- * when the app has no published release on that platform, which the routes
- * answer with a 404.
- *
- * Unfiltered, this is the single batch readChangelogRows describes. Filtered,
- * the slug first has to be turned into the stored labels it stands for
- * (labels are stored as typed, and SQL can't derive a slug), which costs one
- * small indexed query before the batch. That is paid only on a cache miss of
- * a filtered page, and it means an unknown slug costs one query, not a render.
+ * when the app has no platform with that slug and a published release, which
+ * the routes answer with a 404. Either way, one batch (see readChangelogRows).
  */
 export async function fetchChangelogData(db: D1Database, appId: number, cursor?: PageCursor | null): Promise<ChangelogData>;
 export async function fetchChangelogData(
@@ -419,10 +407,8 @@ export async function fetchChangelogData(
   cursor: PageCursor | null = null,
   platform: string | null = null,
 ): Promise<ChangelogData | null> {
-  if (platform === null) return assembleChangelog(await readChangelogRows(db, appId, cursor));
-  const choice = (await readPlatformChoices(db, appId)).find((p) => p.slug === platform);
-  if (!choice) return null;
-  return assembleChangelog(await readChangelogRows(db, appId, cursor, choice.labels), platform);
+  const data = assembleChangelog(await readChangelogRows(db, appId, cursor, platform), platform);
+  return platform !== null && !data.activePlatform ? null : data;
 }
 
 /**
@@ -437,7 +423,7 @@ export async function fetchReleasePageData(
   version: string,
 ): Promise<{ release: ReleaseWithEntries | null; settings: Record<string, string> }> {
   const [release, entries, media, settings] = await db.batch<any>([
-    db.prepare('SELECT * FROM releases WHERE app_id = ? AND version = ?').bind(appId, version),
+    db.prepare(`SELECT ${RELEASE_SELECT} FROM ${RELEASE_FROM} WHERE r.app_id = ? AND r.version = ?`).bind(appId, version),
     db
       .prepare(
         `SELECT e.*, s.name AS section_name

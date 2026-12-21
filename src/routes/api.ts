@@ -22,7 +22,17 @@ import {
   getReleaseVersionsForEntry,
   type UpdateReleaseData,
 } from '../services/releases';
-import { parsePlatformInput } from '../services/platforms';
+import {
+  createPlatform,
+  deletePlatform,
+  findPlatform,
+  getPlatform,
+  listPlatforms,
+  movePlatform,
+  platformReleaseVersions,
+  renamePlatform,
+  resolvePlatformInput,
+} from '../services/platforms';
 import {
   getAppSetting,
   getAllAppSettings,
@@ -74,11 +84,11 @@ type ApiEnv = {
   Variables: {
     apiKeyAppId: number;
     /**
-     * Platform labels this request took off a release (renamed, cleared or
-     * deleted with it). The post-mutation purge reads the app's platforms after
-     * the change, so it is told about these to drop their filtered pages too.
+     * Platform slugs this request removed (a platform renamed or deleted). The
+     * post-mutation purge reads the app's platforms after the change, so it is
+     * told about these to drop their filtered pages too.
      */
-    formerPlatforms?: string[];
+    formerPlatformSlugs?: string[];
   };
 };
 
@@ -150,9 +160,9 @@ async function purgeAppReleasePages(
   await purgeReleasePages(c.env, baseUrlFor(c), app, versions);
 }
 
-/** Note a platform label this request took off a release (see formerPlatforms). */
-function noteFormerPlatform(c: Context<ApiEnv>, before: string | null | undefined, after: string | null | undefined) {
-  if (before && before !== after) c.set('formerPlatforms', [...(c.get('formerPlatforms') ?? []), before]);
+/** Note a platform slug this request removed (see formerPlatformSlugs). */
+function noteFormerPlatformSlug(c: Context<ApiEnv>, slug: string) {
+  c.set('formerPlatformSlugs', [...(c.get('formerPlatformSlugs') ?? []), slug]);
 }
 
 // Apply API key auth to all routes
@@ -174,7 +184,7 @@ api.use('/*', async (c, next) => {
       c.executionCtx.waitUntil(
         (async () => {
           const app = await getApp(c.env.DB, appId);
-          if (app) await purgePublicCache(c.env, baseUrl, app, c.get('formerPlatforms') ?? []);
+          if (app) await purgePublicCache(c.env, baseUrl, app, c.get('formerPlatformSlugs') ?? []);
         })(),
       );
     }
@@ -448,18 +458,18 @@ api.post('/releases', async (c) => {
       return c.json({ error: 'version is required' }, 400);
     }
 
-    let platform: string | null = null;
+    let platformId: number | null = null;
     if (body.platform !== undefined) {
-      const parsed = parsePlatformInput(body.platform);
-      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-      platform = parsed.value;
+      const resolved = await resolvePlatformInput(c.env.DB, appId, body.platform);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      platformId = resolved.value;
     }
 
     const release = await createRelease(c.env.DB, appId, {
       version: body.version,
       title: body.title,
       summary: body.summary,
-      platform,
+      platform_id: platformId,
     });
     return c.json(release, 201);
   } catch (err) {
@@ -513,9 +523,9 @@ api.put('/releases/:id', async (c) => {
     // Settable whatever the release's status, so installations can label
     // releases published before platforms existed.
     if (rawPlatform !== undefined) {
-      const parsed = parsePlatformInput(rawPlatform);
-      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-      update.platform = parsed.value;
+      const resolved = await resolvePlatformInput(c.env.DB, appId, rawPlatform);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      update.platform_id = resolved.value;
     }
 
     // The version is the permalink, so a rename leaves a stale page at the old
@@ -523,7 +533,6 @@ api.put('/releases/:id', async (c) => {
     const before = await getRelease(c.env.DB, appId, id);
     const release = await updateRelease(c.env.DB, appId, id, update, entryIds);
     if (!release) return c.json({ error: 'Release not found' }, 404);
-    noteFormerPlatform(c, before?.platform, release.platform);
 
     const versions = new Set<string>([release.version]);
     if (before) versions.add(before.version);
@@ -547,7 +556,6 @@ api.delete('/releases/:id', async (c) => {
     if (!deleted) return c.json({ error: 'Release not found' }, 404);
 
     if (existing) {
-      noteFormerPlatform(c, existing.platform, null);
       c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, [existing.version]));
     }
 
@@ -575,6 +583,107 @@ api.post('/releases/:id/publish', async (c) => {
     return c.json(presentRelease(c, release));
   } catch (err) {
     return c.json({ error: 'Failed to publish release' }, 500);
+  }
+});
+
+// ─── Platforms ─────────────────────────────────────────────
+// The app's managed list of platforms. A release's `platform` must name one.
+// Renaming or deleting one moves or removes its `?platform=` URLs, so the old
+// slug is purged with the rest (see formerPlatformSlugs), and so are the
+// permalinks of its releases, which show its name.
+
+/** The app's platform an id path segment names, or null. */
+async function platformFromParam(c: Context<ApiEnv>) {
+  const id = parseInt(c.req.param('id') ?? '', 10);
+  if (isNaN(id)) return null;
+  return getPlatform(c.env.DB, c.get('apiKeyAppId'), id);
+}
+
+api.get('/platforms', async (c) => {
+  try {
+    const platforms = await listPlatforms(c.env.DB, c.get('apiKeyAppId'));
+    return c.json(platforms);
+  } catch (err) {
+    return c.json({ error: 'Failed to list platforms' }, 500);
+  }
+});
+
+api.post('/platforms', async (c) => {
+  try {
+    const appId = c.get('apiKeyAppId');
+    const body = await c.req.json<{ name?: unknown; position?: unknown }>();
+    if (body.position !== undefined && typeof body.position !== 'number') {
+      return c.json({ error: 'position must be a number' }, 400);
+    }
+    const created = await createPlatform(c.env.DB, appId, body.name);
+    if (!created.ok) return c.json({ error: created.error }, 400);
+    if (typeof body.position === 'number') await movePlatform(c.env.DB, appId, created.value.id, body.position);
+    const platform = await getPlatform(c.env.DB, appId, created.value.id);
+    return c.json(platform, 201);
+  } catch (err) {
+    return c.json({ error: 'Failed to create platform' }, 500);
+  }
+});
+
+api.put('/platforms/:id', async (c) => {
+  try {
+    const appId = c.get('apiKeyAppId');
+    const existing = await platformFromParam(c);
+    if (!existing) return c.json({ error: 'Platform not found' }, 404);
+    const body = await c.req.json<{ name?: unknown; position?: unknown }>();
+    if (body.position !== undefined && typeof body.position !== 'number') {
+      return c.json({ error: 'position must be a number' }, 400);
+    }
+
+    if (body.name !== undefined) {
+      const renamed = await renamePlatform(c.env.DB, appId, existing.id, body.name);
+      if (!renamed) return c.json({ error: 'Platform not found' }, 404);
+      if (!renamed.ok) return c.json({ error: renamed.error }, 400);
+      const { before, after } = renamed.value;
+      if (before.slug !== after.slug) noteFormerPlatformSlug(c, before.slug);
+      if (before.name !== after.name) {
+        const versions = await platformReleaseVersions(c.env.DB, appId, existing.id);
+        c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, versions));
+      }
+    }
+    if (typeof body.position === 'number') await movePlatform(c.env.DB, appId, existing.id, body.position);
+
+    const platform = await getPlatform(c.env.DB, appId, existing.id);
+    return c.json(platform);
+  } catch (err) {
+    return c.json({ error: 'Failed to update platform' }, 500);
+  }
+});
+
+/**
+ * Delete a platform. Its releases are left with none, or with `?move_to=`
+ * (another platform's id, name or slug), which merges the two.
+ */
+api.delete('/platforms/:id', async (c) => {
+  try {
+    const appId = c.get('apiKeyAppId');
+    const existing = await platformFromParam(c);
+    if (!existing) return c.json({ error: 'Platform not found' }, 404);
+
+    let moveTo: number | null = null;
+    const rawMoveTo = c.req.query('move_to');
+    if (rawMoveTo) {
+      const target = /^\d+$/.test(rawMoveTo)
+        ? await getPlatform(c.env.DB, appId, parseInt(rawMoveTo, 10))
+        : await findPlatform(c.env.DB, appId, rawMoveTo);
+      if (!target) return c.json({ error: `move_to: no platform "${rawMoveTo}"` }, 400);
+      if (target.id === existing.id) return c.json({ error: 'move_to must be another platform' }, 400);
+      moveTo = target.id;
+    }
+
+    const deleted = await deletePlatform(c.env.DB, appId, existing.id, moveTo);
+    if (!deleted) return c.json({ error: 'Platform not found' }, 404);
+    noteFormerPlatformSlug(c, deleted.platform.slug);
+    c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, deleted.versions));
+
+    return c.json({ success: true, moved: deleted.versions.length, move_to: moveTo });
+  } catch (err) {
+    return c.json({ error: 'Failed to delete platform' }, 500);
   }
 });
 
@@ -731,11 +840,11 @@ api.post('/webhook', async (c) => {
         return c.json({ error: 'release.version is required when release is provided' }, 400);
       }
     }
-    let releasePlatform: string | null = null;
+    let releasePlatformId: number | null = null;
     if (body.release?.platform !== undefined) {
-      const parsed = parsePlatformInput(body.release.platform, 'release.platform');
-      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
-      releasePlatform = parsed.value;
+      const resolved = await resolvePlatformInput(c.env.DB, appId, body.release.platform, 'release.platform');
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      releasePlatformId = resolved.value;
     }
 
     // Check AI/publish settings once for all entries in the batch. An entry
@@ -851,14 +960,14 @@ api.post('/webhook', async (c) => {
           version,
           title: body.release.title,
           summary: body.release.summary,
-          platform: releasePlatform,
+          platform_id: releasePlatformId,
         });
       } else {
         // Only fill in title/summary/platform when currently empty - don't clobber human edits
-        const updates: { title?: string; summary?: string; platform?: string } = {};
+        const updates: { title?: string; summary?: string; platform_id?: number } = {};
         if (body.release.title && !release.title) updates.title = body.release.title;
         if (body.release.summary && !release.summary) updates.summary = body.release.summary;
-        if (releasePlatform && !release.platform) updates.platform = releasePlatform;
+        if (releasePlatformId && !release.platform_id) updates.platform_id = releasePlatformId;
         if (Object.keys(updates).length > 0) {
           await updateRelease(c.env.DB, appId, release.id, updates);
         }

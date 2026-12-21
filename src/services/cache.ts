@@ -12,7 +12,7 @@
 //     purge could not reach expires within a minute on its own.
 
 import type { App } from '../db/schema';
-import { platformQuery, platformSlug } from './platforms';
+import { platformQuery } from './platforms';
 
 /**
  * Edge lifetime of a cached public page (changelog, embed, embed.json, feed,
@@ -119,13 +119,12 @@ export function releasePath(app: App, version: string): string {
 
 /**
  * Full URLs of an app's shared public pages, as stored in the cache: the
- * unfiltered first pages, then the first pages filtered to each platform
- * label given (as stored; the URL uses its slug).
+ * unfiltered first pages, then the first pages filtered to each platform slug
+ * given.
  */
-export function publicPageUrls(baseUrl: string, app: App, platforms: (string | null)[] = []): string[] {
+export function publicPageUrls(baseUrl: string, app: App, platformSlugs: string[] = []): string[] {
   const urls = cachedPathsForApp(app).map((path) => baseUrl + path);
-  const slugs = new Set(platforms.map((p) => (p ? platformSlug(p) : '')).filter(Boolean));
-  for (const slug of slugs) {
+  for (const slug of new Set(platformSlugs.filter(Boolean))) {
     for (const path of cachedPathsForApp(app)) urls.push(baseUrl + path + platformQuery(slug));
   }
   return urls;
@@ -274,32 +273,29 @@ export interface PublicCacheEnv extends CachePurgeSecrets {
 }
 
 /**
- * Every platform label on the app's releases, drafts included: a release
- * unpublished a moment ago may still have a cached filtered page.
+ * The slug of every platform the app has, used or not: a platform whose last
+ * release was just unpublished or moved may still have a cached filtered page.
  */
-async function platformLabelsOf(db: D1Database | undefined, app: App): Promise<string[]> {
+async function platformSlugsOf(db: D1Database | undefined, app: App): Promise<string[]> {
   if (!db) return [];
-  const rows = await db
-    .prepare('SELECT DISTINCT platform FROM releases WHERE app_id = ? AND platform IS NOT NULL')
-    .bind(app.id)
-    .all<{ platform: string }>();
-  return rows.results.map((r) => r.platform);
+  const rows = await db.prepare('SELECT slug FROM platforms WHERE app_id = ?').bind(app.id).all<{ slug: string }>();
+  return rows.results.map((r) => r.slug);
 }
 
 /**
  * Drop the cached changelog, embed, embed.json and feed for one app, both
- * unfiltered and filtered to each platform its releases use. `alsoPlatforms`
- * names labels no release may carry any more (a platform just renamed or
- * deleted), whose filtered pages are stale too.
+ * unfiltered and filtered to each of its platforms. `alsoSlugs` names slugs
+ * the app no longer has (a platform just renamed or deleted), whose filtered
+ * pages are stale too: they must now 404.
  */
 export async function purgePublicCache(
   env: PublicCacheEnv,
   baseUrl: string,
   app: App,
-  alsoPlatforms: (string | null)[] = [],
+  alsoSlugs: string[] = [],
 ): Promise<void> {
-  const platforms = [...(await platformLabelsOf(env.DB, app)), ...alsoPlatforms];
-  await purgeUrls(env, publicPageUrls(baseUrl, app, platforms));
+  const slugs = [...(await platformSlugsOf(env.DB, app)), ...alsoSlugs];
+  await purgeUrls(env, publicPageUrls(baseUrl, app, slugs));
 }
 
 /** Drop the cached permalink pages for the given versions of one app. */

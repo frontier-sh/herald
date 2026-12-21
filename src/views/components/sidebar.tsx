@@ -87,6 +87,7 @@ export const Sidebar: FC<SidebarProps> = ({
     '/admin/entries',
     '/admin/generate',
     '/admin/releases',
+    '/admin/platforms',
     '/admin/customise',
     '/admin/apps',
     '/admin/settings',
@@ -153,6 +154,14 @@ export const Sidebar: FC<SidebarProps> = ({
             <circle cx="5" cy="5" r=".75" fill="currentColor" />
           </svg>
           Releases
+        </a>
+        <a href="/admin/platforms" class={isActive('/admin/platforms') ? 'active' : ''}>
+          <svg class="nav-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round">
+            <rect x="1.5" y="2.5" width="9" height="6.5" rx="1" />
+            <path d="M4 12.5h4M6 9v3.5" />
+            <rect x="11.5" y="5.5" width="3" height="8" rx="0.75" />
+          </svg>
+          Platforms
         </a>
         <a href="/admin/customise" class={isActive('/admin/customise') ? 'active' : ''}>
           <svg class="nav-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
