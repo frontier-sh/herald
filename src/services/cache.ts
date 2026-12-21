@@ -12,6 +12,7 @@
 //     purge could not reach expires within a minute on its own.
 
 import type { App } from '../db/schema';
+import { platformQuery, platformSlug } from './platforms';
 
 /**
  * Edge lifetime of a cached public page (changelog, embed, embed.json, feed,
@@ -32,7 +33,7 @@ export const PURGED_PAGE_EDGE_TTL_SECONDS = 86_400;
 // ─── Page cache keys and lifetimes ──────────────────────
 
 /** Query parameters that change what a public page shows. */
-export const PAGE_QUERY_PARAMS = ['before'] as const;
+export const PAGE_QUERY_PARAMS = ['before', 'platform'] as const;
 
 /**
  * The URL a public page is cached under: the request URL keeping only the
@@ -56,6 +57,12 @@ export function pageCacheKeyUrl(url: string): string {
  * An older page of a changelog (`?before=`). Purges name only the first page,
  * so these always carry the short lifetime: a later page only changes when an
  * update on it is edited, removed or backdated, and then within a minute.
+ *
+ * A platform's first page (`?platform=mac`, no `?before=`) is not an older
+ * page: purges name it (see publicPageUrls), so it gets the long lifetime like
+ * the unfiltered one. Readers who follow one platform mostly land on exactly
+ * that page, and with zone purge it would otherwise re-render in every data
+ * centre every minute. The cost is a read of the app's platforms per purge.
  */
 export function isOlderPage(url: string): boolean {
   return new URL(url).searchParams.has('before');
@@ -76,8 +83,9 @@ export function pageCacheControl(env: CachePurgeSecrets, url?: string): string {
 }
 
 /**
- * Same rule as appBasePath() in ./apps — inlined so this module has no runtime
- * imports and stays testable under `node --test`.
+ * Same rule as appBasePath() in ./apps — inlined so this module imports
+ * nothing that touches the Workers runtime and stays testable under
+ * `node --test` (./platforms is pure).
  */
 function basePathOf(app: App): string {
   return app.is_default ? '' : `/${app.slug}`;
@@ -109,9 +117,18 @@ export function releasePath(app: App, version: string): string {
   return `${basePathOf(app)}/releases/${encodeURIComponent(version)}`;
 }
 
-/** Full URLs of an app's shared public pages, as stored in the cache. */
-export function publicPageUrls(baseUrl: string, app: App): string[] {
-  return cachedPathsForApp(app).map((path) => baseUrl + path);
+/**
+ * Full URLs of an app's shared public pages, as stored in the cache: the
+ * unfiltered first pages, then the first pages filtered to each platform
+ * label given (as stored; the URL uses its slug).
+ */
+export function publicPageUrls(baseUrl: string, app: App, platforms: (string | null)[] = []): string[] {
+  const urls = cachedPathsForApp(app).map((path) => baseUrl + path);
+  const slugs = new Set(platforms.map((p) => (p ? platformSlug(p) : '')).filter(Boolean));
+  for (const slug of slugs) {
+    for (const path of cachedPathsForApp(app)) urls.push(baseUrl + path + platformQuery(slug));
+  }
+  return urls;
 }
 
 /** Full URLs of the permalink pages for the given versions of one app. */
@@ -251,13 +268,38 @@ export async function cacheResponse(request: Request, response: Response): Promi
 
 // ─── Purges by page ─────────────────────────────────────
 
-/** Drop the cached changelog, embed, embed.json and feed for one app. */
+/** What purgePublicCache needs: the purge secrets, and D1 to list platforms. */
+export interface PublicCacheEnv extends CachePurgeSecrets {
+  DB?: D1Database;
+}
+
+/**
+ * Every platform label on the app's releases, drafts included: a release
+ * unpublished a moment ago may still have a cached filtered page.
+ */
+async function platformLabelsOf(db: D1Database | undefined, app: App): Promise<string[]> {
+  if (!db) return [];
+  const rows = await db
+    .prepare('SELECT DISTINCT platform FROM releases WHERE app_id = ? AND platform IS NOT NULL')
+    .bind(app.id)
+    .all<{ platform: string }>();
+  return rows.results.map((r) => r.platform);
+}
+
+/**
+ * Drop the cached changelog, embed, embed.json and feed for one app, both
+ * unfiltered and filtered to each platform its releases use. `alsoPlatforms`
+ * names labels no release may carry any more (a platform just renamed or
+ * deleted), whose filtered pages are stale too.
+ */
 export async function purgePublicCache(
-  env: CachePurgeSecrets,
+  env: PublicCacheEnv,
   baseUrl: string,
   app: App,
+  alsoPlatforms: (string | null)[] = [],
 ): Promise<void> {
-  await purgeUrls(env, publicPageUrls(baseUrl, app));
+  const platforms = [...(await platformLabelsOf(env.DB, app)), ...alsoPlatforms];
+  await purgeUrls(env, publicPageUrls(baseUrl, app, platforms));
 }
 
 /** Drop the cached permalink pages for the given versions of one app. */

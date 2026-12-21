@@ -22,7 +22,9 @@ import {
   deleteRelease,
   publishRelease,
   getReleaseVersionsForEntry,
+  listPlatformLabels,
 } from '../services/releases';
+import { parsePlatformInput } from '../services/platforms';
 import {
   getAllSettings,
   getSetting,
@@ -114,6 +116,8 @@ type AdminEnv = {
     currentApp: App;
     // Every app, for the sidebar switcher.
     apps: App[];
+    // Platform labels this request took off a release (see noteFormerPlatform).
+    formerPlatforms?: string[];
   };
 };
 
@@ -245,10 +249,21 @@ admin.use('/*', async (c, next) => {
     const status = c.res.status;
     const app = c.get('currentApp');
     if (app && ((status >= 200 && status < 400) || status === 302)) {
-      c.executionCtx.waitUntil(purgePublicCache(c.env, requestBaseUrl(c), app));
+      c.executionCtx.waitUntil(
+        purgePublicCache(c.env, requestBaseUrl(c), app, c.get('formerPlatforms') ?? []),
+      );
     }
   }
 });
+
+/**
+ * Note a platform label this request took off a release (renamed, cleared or
+ * deleted with it). The purge above reads the app's platforms after the
+ * change, so it needs telling to drop that platform's filtered pages too.
+ */
+function noteFormerPlatform(c: Context<AdminEnv>, before: string | null | undefined, after: string | null | undefined) {
+  if (before && before !== after) c.set('formerPlatforms', [...(c.get('formerPlatforms') ?? []), before]);
+}
 
 // ─── Onboarding ─────────────────────────────────────────
 
@@ -1152,11 +1167,13 @@ admin.get('/releases/new', async (c) => {
   // Fetch all entries (draft and published) that could be included
   const availableEntries = await listEntries(c.env.DB, app.id);
   const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
+  const platformSuggestions = await listPlatformLabels(c.env.DB, app.id);
 
   return c.html(
     <AdminLayout title="New Release" currentPath="/admin/releases" flash={flash} {...chrome(c)}>
       <ReleaseEdit
         availableEntries={availableEntries}
+        platformSuggestions={platformSuggestions}
         timezone={timezone}
         basePath={appBasePath(app)}
       />
@@ -1179,6 +1196,11 @@ admin.post('/releases', async (c) => {
     setFlash(c, 'error', 'Version is required.');
     return c.redirect('/admin/releases/new');
   }
+  const platform = parsePlatformInput(body['platform'] ?? null, 'Platform');
+  if (!platform.ok) {
+    setFlash(c, 'error', `${platform.error}.`);
+    return c.redirect('/admin/releases/new');
+  }
 
   try {
     const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
@@ -1191,6 +1213,7 @@ admin.post('/releases', async (c) => {
       title,
       summary,
       release_date: releaseDate,
+      platform: platform.value,
     });
 
     // Collect entry IDs from checkboxes and order field
@@ -1248,12 +1271,14 @@ admin.get('/releases/:id', async (c) => {
   // Fetch all entries that could be included
   const availableEntries = await listEntries(c.env.DB, app.id);
   const timezone = normalizeTimezone(await getAppSetting(c.env.DB, app.id, 'timezone'));
+  const platformSuggestions = await listPlatformLabels(c.env.DB, app.id);
 
   return c.html(
     <AdminLayout title={`Edit: ${release.version}`} currentPath="/admin/releases" flash={flash} {...chrome(c)}>
       <ReleaseEdit
         release={release}
         availableEntries={availableEntries}
+        platformSuggestions={platformSuggestions}
         timezone={timezone}
         basePath={appBasePath(app)}
       />
@@ -1282,6 +1307,11 @@ admin.post('/releases/:id', async (c) => {
     setFlash(c, 'error', 'Version is required.');
     return c.redirect(`/admin/releases/${id}`);
   }
+  const platform = parsePlatformInput(body['platform'] ?? null, 'Platform');
+  if (!platform.ok) {
+    setFlash(c, 'error', `${platform.error}.`);
+    return c.redirect(`/admin/releases/${id}`);
+  }
 
   try {
     const previous = await getRelease(c.env.DB, app.id, id);
@@ -1304,10 +1334,12 @@ admin.post('/releases/:id', async (c) => {
       summary: string;
       status?: ReleaseStatus;
       release_date?: string;
+      platform: string | null;
     } = {
       version,
       title,
       summary,
+      platform: platform.value,
     };
 
     if (status === 'draft') {
@@ -1326,6 +1358,7 @@ admin.post('/releases/:id', async (c) => {
       setFlash(c, 'error', 'Release not found.');
       return c.redirect('/admin/releases');
     }
+    noteFormerPlatform(c, previous?.platform, release.platform);
 
     // If publish was requested, publish the release
     if (status === 'published') {
@@ -1369,6 +1402,7 @@ admin.post('/releases/:id/delete', async (c) => {
       setFlash(c, 'error', 'Release not found.');
     } else {
       if (existing) {
+        noteFormerPlatform(c, existing.platform, null);
         c.executionCtx.waitUntil(
           purgeReleasePages(c.env, requestBaseUrl(c), app, [existing.version]),
         );
@@ -1446,6 +1480,7 @@ admin.get('/customise', async (c) => {
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     publish_notify_pending: 0,
+    platform: null,
     entries: [
       { id: 1, app_id: app.id, title: 'Dark mode support', content: 'Added full dark mode with system preference detection.', category: 'added' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },
       { id: 2, app_id: app.id, title: 'Login page not loading on mobile devices', content: 'Resolved an issue where the login form failed to render on iOS Safari.', category: 'fixed' as const, section_id: null, section_name: null, status: 'published' as const, published_at: new Date().toISOString(), entry_date: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: 'manual' as const, source_metadata: null, commit_sha: null, ai_status: null, raw_content: null, publish_on_ai_complete: 0, media: [] },

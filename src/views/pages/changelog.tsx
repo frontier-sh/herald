@@ -11,6 +11,7 @@ import {
   parseStoredDate,
   toIsoUtc,
 } from '../../services/datetime';
+import { PlatformBadge } from '../components/platform-badge';
 
 interface ReleaseWithEntries extends Release {
   entries: EntryWithSection[];
@@ -32,6 +33,15 @@ interface ChangelogProps {
   olderHref?: string | null;
   /** Link back to the newest updates, on every page but the first. */
   newestHref?: string | null;
+  /**
+   * The filter row's platforms after "All", newest first, each with the link
+   * that filters to it; empty for no row (see platformFilterRow).
+   */
+  platforms?: { label: string; slug: string; href: string }[];
+  /** Link to every platform's updates together (the filter row's "All"). */
+  allPlatformsHref?: string;
+  /** Slug of the platform this page is filtered to, or null for all. */
+  activePlatform?: string | null;
 }
 
 interface DateBucket {
@@ -272,13 +282,25 @@ export const EntriesBySectionView: FC<{ entries: EntryWithSection[] }> = ({ entr
 
 // A single release rendered inside a date bucket: version + title + summary,
 // then its entries sub-grouped by category or section.
-const ReleaseBlock: FC<{ release: ReleaseWithEntries; useSection: boolean; basePath: string }> = ({ release, useSection, basePath }) => {
+// `showPlatform` is off on a page filtered to one platform, where every
+// release's badge would say the same thing.
+const ReleaseBlock: FC<{ release: ReleaseWithEntries; useSection: boolean; basePath: string; showPlatform?: boolean }> = ({ release, useSection, basePath, showPlatform = true }) => {
   const summaryHtml = renderMarkdown(release.summary || '');
   const releaseHref = `${basePath}/releases/${encodeURIComponent(release.version)}`;
+  const version = <a href={releaseHref} class="timeline-version timeline-version-link">{release.version}</a>;
   return (
-    <article class="timeline-release" id={`release-${release.version}`}>
+    <article class="timeline-release" id={`release-${release.version}`} data-platform={release.platform ?? undefined}>
       <header class="timeline-release-header">
-        <a href={releaseHref} class="timeline-version timeline-version-link">{release.version}</a>
+        {/* Wrapped only when there is a badge, so releases without a platform
+            keep exactly the markup they always had. */}
+        {showPlatform && release.platform ? (
+          <div class="timeline-release-meta">
+            {version}
+            <PlatformBadge platform={release.platform} />
+          </div>
+        ) : (
+          version
+        )}
         {release.title && (
           <h2 class="timeline-release-title">
             <a href={releaseHref}>{release.title}</a>
@@ -310,6 +332,9 @@ export const Changelog: FC<ChangelogProps> = ({
   showDescription = true,
   olderHref = null,
   newestHref = null,
+  platforms = [],
+  allPlatformsHref = basePath || '/',
+  activePlatform = null,
 }) => {
   const hasContent = releases.length > 0 || standaloneEntries.length > 0;
   const allCategories = collectCategories(releases, standaloneEntries);
@@ -319,18 +344,46 @@ export const Changelog: FC<ChangelogProps> = ({
   const showHeroDescription = showDescription && !!projectDescription;
   const heroHasContent = showHeroTitle || showHeroDescription;
   const showFilters = hasContent && !useSection && allCategories.length > 0;
+  const showPlatforms = platforms.length > 0;
 
   return (
     <div class="changelog">
       {/* Title, description and filters together, so a theme can place
           them as one unit (Studio pins them beside the feed). */}
-      {(heroHasContent || showFilters) && (
+      {(heroHasContent || showFilters || showPlatforms) && (
         <div class="changelog-intro">
           {heroHasContent && (
             <div class="changelog-hero">
               {showHeroTitle && <h1 class="changelog-title">{projectName}</h1>}
               {showHeroDescription && <p class="changelog-subtitle">{projectDescription}</p>}
             </div>
+          )}
+
+          {/* Links, not buttons: each platform is its own page (and feed),
+              so paging and caching work per platform. Styled as the
+              neutral "All" category pill in every theme. */}
+          {showPlatforms && (
+            <nav class="category-filters platform-filters" aria-label="Platforms">
+              <a
+                class={`category-pill platform-pill${activePlatform ? '' : ' active'}`}
+                data-category="all"
+                href={allPlatformsHref}
+                aria-current={activePlatform ? undefined : 'page'}
+              >
+                All
+              </a>
+              {platforms.map((p) => (
+                <a
+                  class={`category-pill platform-pill${p.slug === activePlatform ? ' active' : ''}`}
+                  data-category="all"
+                  data-platform={p.slug}
+                  href={p.href}
+                  aria-current={p.slug === activePlatform ? 'page' : undefined}
+                >
+                  {p.label}
+                </a>
+              ))}
+            </nav>
           )}
 
           {showFilters && (
@@ -374,7 +427,7 @@ export const Changelog: FC<ChangelogProps> = ({
                 </div>
                 <div class="timeline-content">
                   {bucket.releases.map((release) => (
-                    <ReleaseBlock release={release} useSection={useSection} basePath={basePath} />
+                    <ReleaseBlock release={release} useSection={useSection} basePath={basePath} showPlatform={!activePlatform} />
                   ))}
                   {bucket.standalone.length > 0 && (
                     <div class="timeline-standalone">

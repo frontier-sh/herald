@@ -83,6 +83,8 @@ export function buildEmbedJson(
       version: r.version,
       title: r.title,
       summary: r.summary,
+      // The label as stored (`iPhone & iPad`), or null.
+      platform: r.platform ?? null,
       published_at: r.published_at,
       date: effectiveReleaseDate(r),
       url: `${changelogUrl}/releases/${encodeURIComponent(r.version)}`,

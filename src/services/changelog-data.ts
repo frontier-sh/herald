@@ -4,6 +4,7 @@
 import type { EntryMedia, EntryWithSection, Release } from '../db/schema';
 import type { ReleaseWithEntries } from './releases';
 import { resolveThemeId } from './themes';
+import { platformChoices, type PlatformChoice, type PlatformRow } from './platforms';
 
 export type { ReleaseWithEntries };
 
@@ -128,11 +129,28 @@ const PAGE_SIZE_PLUS_ONE = `(${ITEM_LIMIT_SQL} + 1)`;
 const AFTER_CURSOR = (shownAt: string, id: string, kind: string) =>
   `(${shownAt} < ?2 OR ${id} < ?4 OR (${id} = ?4 AND '${kind}' < ?3))`;
 const ORDER = `COALESCE(shown_at, '') DESC, id DESC, kind DESC`;
-const PICKED = `
+
+/**
+ * The page pick, unfiltered (`platformLabels` 0) or filtered to releases whose
+ * platform is one of `platformLabels` labels, bound as ?5 onwards (labels that
+ * share a slug, see platformChoices). Filtering happens here, inside the walk,
+ * so a filtered page is still `limit` updates long and its cursor still points
+ * at the right next page. Under a platform, standalone entries belong to no
+ * release and so to no platform: the entry walks are switched off.
+ *
+ * With one label (the usual case) the release walks run over
+ * idx_releases_platform_order from migration 0015 instead of 0014's index.
+ */
+function pickedSql(platformLabels: number): string {
+  const filtered = platformLabels > 0;
+  const placeholders = Array.from({ length: platformLabels }, (_, i) => `?${i + 5}`).join(', ');
+  const releaseFilter = filtered ? `AND platform IN (${placeholders})` : '';
+  const entryFilter = filtered ? 'AND 0' : '';
+  return `
   release_candidates AS (
     SELECT id, ${RELEASE_SHOWN_AT} AS shown_at
     FROM releases
-    WHERE app_id = ?1 AND status = 'published'
+    WHERE app_id = ?1 AND status = 'published' ${releaseFilter}
       AND ${RELEASE_SHOWN_AT} <= ?2
       AND ${AFTER_CURSOR(RELEASE_SHOWN_AT, 'id', 'release')}
     ORDER BY shown_at DESC, id DESC
@@ -140,7 +158,7 @@ const PICKED = `
   undated_releases AS (
     SELECT id, NULL AS shown_at
     FROM releases
-    WHERE app_id = ?1 AND status = 'published' AND ${RELEASE_SHOWN_AT} IS NULL
+    WHERE app_id = ?1 AND status = 'published' ${releaseFilter} AND ${RELEASE_SHOWN_AT} IS NULL
       AND ${AFTER_CURSOR("''", 'id', 'release')}
     ORDER BY id DESC
     LIMIT ${PAGE_SIZE_PLUS_ONE}),
@@ -150,7 +168,7 @@ const PICKED = `
   entry_candidates AS (
     SELECT e.id, ${ENTRY_SHOWN_AT} AS shown_at
     FROM entries e
-    WHERE ${ENTRY_SHOWN_AT} >= COALESCE((SELECT shown_at FROM entry_cutoff), '')
+    WHERE ${ENTRY_SHOWN_AT} >= COALESCE((SELECT shown_at FROM entry_cutoff), '') ${entryFilter}
       AND ${ENTRY_SHOWN_AT} <= ?2
       AND ${AFTER_CURSOR(ENTRY_SHOWN_AT, 'e.id', 'entry')}
       AND ${STANDALONE}
@@ -159,7 +177,7 @@ const PICKED = `
   undated_entries AS (
     SELECT e.id, NULL AS shown_at
     FROM entries e
-    WHERE ${ENTRY_SHOWN_AT} IS NULL AND (SELECT shown_at FROM entry_cutoff) IS NULL
+    WHERE ${ENTRY_SHOWN_AT} IS NULL AND (SELECT shown_at FROM entry_cutoff) IS NULL ${entryFilter}
       AND ${AFTER_CURSOR("''", 'e.id', 'entry')}
       AND ${STANDALONE}
     ORDER BY e.id DESC
@@ -179,6 +197,25 @@ const PICKED = `
     SELECT kind, id, shown_at FROM page_plus ORDER BY ${ORDER} LIMIT ${ITEM_LIMIT_SQL}),
   picked_releases AS (SELECT id FROM picked WHERE kind = 'release'),
   picked_standalone AS (SELECT id FROM picked WHERE kind = 'entry')`;
+}
+
+/**
+ * Each platform label of the app's published releases, with its newest
+ * release (see platformChoices). Runs over idx_releases_platform_order alone.
+ */
+const PLATFORM_ROWS_SQL = `
+  SELECT platform, MAX(shown_at) AS latest, MAX(id) AS latest_id
+  FROM (
+    SELECT platform, ${RELEASE_SHOWN_AT} AS shown_at, id
+    FROM releases
+    WHERE app_id = ?1 AND status = 'published' AND platform IS NOT NULL)
+  GROUP BY platform`;
+
+/** The platforms of an app's published releases, newest first. */
+export async function readPlatformChoices(db: D1Database, appId: number): Promise<PlatformChoice[]> {
+  const rows = await db.prepare(PLATFORM_ROWS_SQL).bind(appId).all<PlatformRow>();
+  return platformChoices(rows.results);
+}
 
 /** The rows one changelog render needs, as read from D1. */
 export interface ChangelogRows {
@@ -193,6 +230,8 @@ export interface ChangelogRows {
   media: MediaRow[];
   /** The page in public order, plus the first update of the next page if any. */
   order: { kind: 'release' | 'entry'; id: number; shown_at: string | null }[];
+  /** Each platform label of the app's published releases (see platformChoices). */
+  platforms: PlatformRow[];
 }
 
 /**
@@ -207,11 +246,14 @@ export async function readChangelogRows(
   db: D1Database,
   appId: number,
   cursor: PageCursor | null = null,
+  platformLabels: string[] = [],
 ): Promise<ChangelogRows> {
   const { shownAt, kind, id } = cursor ?? FIRST_PAGE;
-  const binds = [appId, shownAt, kind, id] as const;
-  const [settings, releases, releaseEntries, standaloneEntries, media, order] = await db.batch<any>([
+  const binds = [appId, shownAt, kind, id, ...platformLabels] as const;
+  const PICKED = pickedSql(platformLabels.length);
+  const [settings, platforms, releases, releaseEntries, standaloneEntries, media, order] = await db.batch<any>([
     db.prepare('SELECT key, value FROM app_settings WHERE app_id = ?1').bind(appId),
+    db.prepare(PLATFORM_ROWS_SQL).bind(appId),
     db
       .prepare(
         `WITH ${PICKED}
@@ -270,6 +312,7 @@ export async function readChangelogRows(
     standaloneEntries: standaloneEntries.results,
     media: media.results,
     order: order.results,
+    platforms: platforms.results,
   };
 }
 
@@ -290,8 +333,11 @@ function settingsMap(rows: { key: string; value: string | null }[]): Record<stri
   return settings;
 }
 
-/** Turn the rows into the shape the public views render. Pure; no I/O. */
-export function assembleChangelog(rows: ChangelogRows) {
+/**
+ * Turn the rows into the shape the public views render. Pure; no I/O.
+ * `platform` is the slug the page is filtered to, if any.
+ */
+export function assembleChangelog(rows: ChangelogRows, platform: string | null = null) {
   const settings = settingsMap(rows.settings);
   const projectName = settings['project_name'] || 'Changelog';
   const projectDescription = settings['project_description'] || '';
@@ -338,12 +384,45 @@ export function assembleChangelog(rows: ChangelogRows) {
   const showDescription = settings['show_description'] !== 'false';
   const hideAttribution = settings['hide_attribution'] === 'true';
 
-  return { projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
+  // Every platform of the app, for the filter row (shown from two up) and
+  // the one this page is filtered to.
+  const platforms = platformChoices(rows.platforms ?? []);
+  const activePlatform = platform ? platforms.find((p) => p.slug === platform) ?? null : null;
+
+  return { platforms, activePlatform, projectName, projectDescription, releases, standaloneEntries, nextCursor, logoUrl, faviconUrl, entryGrouping, theme, primaryColor, timezone, dateGrouping, showTitle, showDescription, hideAttribution };
 }
 
-/** One page of an app's public changelog: the first, or the one after `cursor`. */
-export async function fetchChangelogData(db: D1Database, appId: number, cursor: PageCursor | null = null) {
-  return assembleChangelog(await readChangelogRows(db, appId, cursor));
+export type ChangelogData = ReturnType<typeof assembleChangelog>;
+
+/**
+ * One page of an app's public changelog: the first, or the one after `cursor`,
+ * of every update or (`platform`, a slug) of one platform's releases. Null
+ * when the app has no published release on that platform, which the routes
+ * answer with a 404.
+ *
+ * Unfiltered, this is the single batch readChangelogRows describes. Filtered,
+ * the slug first has to be turned into the stored labels it stands for
+ * (labels are stored as typed, and SQL can't derive a slug), which costs one
+ * small indexed query before the batch. That is paid only on a cache miss of
+ * a filtered page, and it means an unknown slug costs one query, not a render.
+ */
+export async function fetchChangelogData(db: D1Database, appId: number, cursor?: PageCursor | null): Promise<ChangelogData>;
+export async function fetchChangelogData(
+  db: D1Database,
+  appId: number,
+  cursor: PageCursor | null,
+  platform: string | null,
+): Promise<ChangelogData | null>;
+export async function fetchChangelogData(
+  db: D1Database,
+  appId: number,
+  cursor: PageCursor | null = null,
+  platform: string | null = null,
+): Promise<ChangelogData | null> {
+  if (platform === null) return assembleChangelog(await readChangelogRows(db, appId, cursor));
+  const choice = (await readPlatformChoices(db, appId)).find((p) => p.slug === platform);
+  if (!choice) return null;
+  return assembleChangelog(await readChangelogRows(db, appId, cursor, choice.labels), platform);
 }
 
 /**

@@ -2348,6 +2348,12 @@ tbody tr:hover {
   border-radius: var(--radius-md);
 }
 
+.release-card-platform {
+  color: var(--color-text-secondary);
+  background-color: var(--color-bg-secondary);
+  text-transform: none;
+}
+
 .release-card-badges {
   display: flex;
   gap: var(--space-2);
@@ -2784,6 +2790,45 @@ tbody tr:hover {
   color: var(--pill-text);
   background-color: var(--pill-bg);
   border-color: color-mix(in srgb, var(--pill-text) 35%, transparent);
+}
+
+/* ============================================
+   Platform Filter Row and Badge
+   ============================================
+   An app whose releases name two or more platforms gets a row of links
+   above the list (All, then each platform), drawn with the category pill
+   styles so every theme already has a look for it. Each release then
+   carries a small platform badge beside its version. */
+.platform-pill {
+  text-decoration: none;
+}
+
+.changelog-intro .platform-filters:has(+ .category-filters) {
+  margin-bottom: var(--space-3);
+}
+
+.timeline-release-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The shape of the admin category badge, coloured from the theme tokens. */
+.platform-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2em 0.65em;
+  font-family: var(--cl-font-body);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  color: var(--cl-text-2);
+  background-color: var(--cl-surface-muted);
+  border: 1px solid var(--cl-border);
+  border-radius: var(--radius-full);
 }
 
 /* ============================================
@@ -5732,4 +5777,53 @@ a.timeline-version:hover {
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
+}
+
+/* ============================================
+   Platforms, per theme
+   ============================================ */
+[data-theme="studio"] .platform-pill::before {
+  display: none;
+}
+
+[data-theme="gazette"] .changelog-intro .platform-filters {
+  margin-bottom: 0;
+}
+
+[data-theme="gazette"] .platform-badge {
+  padding: 0.15em 0.5em;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: none;
+  border-color: var(--cl-text-2);
+  border-radius: 0;
+}
+
+[data-theme="notion"] .platform-badge {
+  padding: 1px 6px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  border-color: transparent;
+  border-radius: 4px;
+}
+
+[data-theme="opencode"] .platform-badge {
+  font-family: var(--cl-font-mono);
+  font-weight: 500;
+  letter-spacing: 0;
+  background: none;
+  border-radius: 4px;
+}
+
+[data-theme="midnight"] .platform-badge {
+  padding: 2px 8px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--cl-muted);
+  background: none;
+  border-color: var(--cl-border-strong);
+  border-radius: 6px;
 }

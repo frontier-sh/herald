@@ -20,7 +20,9 @@ import {
   publishRelease,
   appendEntriesToRelease,
   getReleaseVersionsForEntry,
+  type UpdateReleaseData,
 } from '../services/releases';
+import { parsePlatformInput } from '../services/platforms';
 import {
   getAppSetting,
   getAllAppSettings,
@@ -67,7 +69,18 @@ import type { Category, EntryMedia, EntryStatus, ReleaseStatus } from '../db/sch
  * router — the payloads carry no app/tenant field, so existing GitHub Actions
  * keep hitting the default app with byte-identical requests.
  */
-type ApiEnv = { Bindings: Bindings; Variables: { apiKeyAppId: number } };
+type ApiEnv = {
+  Bindings: Bindings;
+  Variables: {
+    apiKeyAppId: number;
+    /**
+     * Platform labels this request took off a release (renamed, cleared or
+     * deleted with it). The post-mutation purge reads the app's platforms after
+     * the change, so it is told about these to drop their filtered pages too.
+     */
+    formerPlatforms?: string[];
+  };
+};
 
 const api = new Hono<ApiEnv>();
 
@@ -137,6 +150,11 @@ async function purgeAppReleasePages(
   await purgeReleasePages(c.env, baseUrlFor(c), app, versions);
 }
 
+/** Note a platform label this request took off a release (see formerPlatforms). */
+function noteFormerPlatform(c: Context<ApiEnv>, before: string | null | undefined, after: string | null | undefined) {
+  if (before && before !== after) c.set('formerPlatforms', [...(c.get('formerPlatforms') ?? []), before]);
+}
+
 // Apply API key auth to all routes
 api.use('/*', apiKeyAuth);
 
@@ -156,7 +174,7 @@ api.use('/*', async (c, next) => {
       c.executionCtx.waitUntil(
         (async () => {
           const app = await getApp(c.env.DB, appId);
-          if (app) await purgePublicCache(c.env, baseUrl, app);
+          if (app) await purgePublicCache(c.env, baseUrl, app, c.get('formerPlatforms') ?? []);
         })(),
       );
     }
@@ -423,16 +441,25 @@ api.post('/releases', async (c) => {
       version?: string;
       title?: string;
       summary?: string;
+      platform?: unknown;
     }>();
 
     if (!body.version) {
       return c.json({ error: 'version is required' }, 400);
     }
 
+    let platform: string | null = null;
+    if (body.platform !== undefined) {
+      const parsed = parsePlatformInput(body.platform);
+      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+      platform = parsed.value;
+    }
+
     const release = await createRelease(c.env.DB, appId, {
       version: body.version,
       title: body.title,
       summary: body.summary,
+      platform,
     });
     return c.json(release, 201);
   } catch (err) {
@@ -477,15 +504,26 @@ api.put('/releases/:id', async (c) => {
       title?: string;
       summary?: string;
       status?: ReleaseStatus;
+      platform?: unknown;
       entryIds?: number[];
     }>();
+
+    const { entryIds, platform: rawPlatform, ...data } = body;
+    const update: UpdateReleaseData = data;
+    // Settable whatever the release's status, so installations can label
+    // releases published before platforms existed.
+    if (rawPlatform !== undefined) {
+      const parsed = parsePlatformInput(rawPlatform);
+      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+      update.platform = parsed.value;
+    }
 
     // The version is the permalink, so a rename leaves a stale page at the old
     // URL as well as at the new one — both are purged.
     const before = await getRelease(c.env.DB, appId, id);
-    const { entryIds, ...data } = body;
-    const release = await updateRelease(c.env.DB, appId, id, data, entryIds);
+    const release = await updateRelease(c.env.DB, appId, id, update, entryIds);
     if (!release) return c.json({ error: 'Release not found' }, 404);
+    noteFormerPlatform(c, before?.platform, release.platform);
 
     const versions = new Set<string>([release.version]);
     if (before) versions.add(before.version);
@@ -509,6 +547,7 @@ api.delete('/releases/:id', async (c) => {
     if (!deleted) return c.json({ error: 'Release not found' }, 404);
 
     if (existing) {
+      noteFormerPlatform(c, existing.platform, null);
       c.executionCtx.waitUntil(purgeAppReleasePages(c, appId, [existing.version]));
     }
 
@@ -653,6 +692,7 @@ api.post('/webhook', async (c) => {
         version?: string;
         title?: string;
         summary?: string;
+        platform?: unknown;
         publish?: boolean;
       };
       entries?: Array<{
@@ -690,6 +730,12 @@ api.post('/webhook', async (c) => {
       if (!body.release.version || typeof body.release.version !== 'string') {
         return c.json({ error: 'release.version is required when release is provided' }, 400);
       }
+    }
+    let releasePlatform: string | null = null;
+    if (body.release?.platform !== undefined) {
+      const parsed = parsePlatformInput(body.release.platform, 'release.platform');
+      if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+      releasePlatform = parsed.value;
     }
 
     // Check AI/publish settings once for all entries in the batch. An entry
@@ -805,12 +851,14 @@ api.post('/webhook', async (c) => {
           version,
           title: body.release.title,
           summary: body.release.summary,
+          platform: releasePlatform,
         });
       } else {
-        // Only fill in title/summary when currently empty - don't clobber human edits
-        const updates: { title?: string; summary?: string } = {};
+        // Only fill in title/summary/platform when currently empty - don't clobber human edits
+        const updates: { title?: string; summary?: string; platform?: string } = {};
         if (body.release.title && !release.title) updates.title = body.release.title;
         if (body.release.summary && !release.summary) updates.summary = body.release.summary;
+        if (releasePlatform && !release.platform) updates.platform = releasePlatform;
         if (Object.keys(updates).length > 0) {
           await updateRelease(c.env.DB, appId, release.id, updates);
         }

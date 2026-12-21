@@ -3,6 +3,7 @@ import type { Release, EntryWithSection, Category } from '../../db/schema';
 import { CATEGORIES } from '../../db/schema';
 import { CategoryBadge } from '../components/category-badge';
 import { effectiveReleaseDate, toDatetimeLocalValue } from '../../services/datetime';
+import { MAX_PLATFORM_LENGTH } from '../../services/platforms';
 
 interface ReleaseEditProps {
   release?: Release & { entries: EntryWithSection[] };
@@ -11,6 +12,8 @@ interface ReleaseEditProps {
   timezone?: string;
   /** URL prefix of the current app: '' for the default app, else '/slug'. */
   basePath?: string;
+  /** Platform labels the app's releases already use, most recent first. */
+  platformSuggestions?: string[];
 }
 
 export const ReleaseEdit: FC<ReleaseEditProps> = ({
@@ -18,6 +21,7 @@ export const ReleaseEdit: FC<ReleaseEditProps> = ({
   availableEntries = [],
   timezone = 'UTC',
   basePath = '',
+  platformSuggestions = [],
 }) => {
   const isEditing = !!release;
   const pageTitle = isEditing ? 'Edit Release' : 'New Release';
@@ -147,20 +151,48 @@ export const ReleaseEdit: FC<ReleaseEditProps> = ({
           </div>
         </div>
 
-        <div class="form-group">
-          <label for="release_date" class="form-label">
-            Date
-          </label>
-          <input
-            type="datetime-local"
-            id="release_date"
-            name="release_date"
-            class="form-input"
-            value={dateValue}
-          />
-          <p class="form-hint">
-            Release date. Shown and grouped on your public changelog. Times are in {timezone}.
-          </p>
+        <div class="form-row">
+          <div class="form-group form-group-half">
+            <label for="release_date" class="form-label">
+              Date
+            </label>
+            <input
+              type="datetime-local"
+              id="release_date"
+              name="release_date"
+              class="form-input"
+              value={dateValue}
+            />
+            <p class="form-hint">
+              Release date. Shown and grouped on your public changelog. Times are in {timezone}.
+            </p>
+          </div>
+          <div class="form-group form-group-half">
+            <label for="platform" class="form-label">
+              Platform
+            </label>
+            <input
+              type="text"
+              id="platform"
+              name="platform"
+              class="form-input"
+              maxlength={MAX_PLATFORM_LENGTH}
+              placeholder="e.g. Web, Mac, iPhone & iPad"
+              autocomplete="off"
+              list="platform-suggestions"
+              value={release?.platform ?? ''}
+            />
+            {/* Existing labels, so a release joins its platform rather than
+                starting a near-duplicate one. */}
+            <datalist id="platform-suggestions">
+              {platformSuggestions.map((label) => (
+                <option value={label} />
+              ))}
+            </datalist>
+            <p class="form-hint">
+              Optional. With two or more platforms, readers can filter your public changelog by platform.
+            </p>
+          </div>
         </div>
 
         <div class="form-group">

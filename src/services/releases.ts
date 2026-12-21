@@ -11,6 +11,8 @@ export interface CreateReleaseData {
   summary?: string;
   /** Editable release date (canonical UTC string). */
   release_date?: string;
+  /** Platform label, already validated by parsePlatformInput. */
+  platform?: string | null;
 }
 
 export interface UpdateReleaseData {
@@ -20,6 +22,8 @@ export interface UpdateReleaseData {
   status?: ReleaseStatus;
   /** Editable release date (canonical UTC string). */
   release_date?: string;
+  /** Platform label, already validated by parsePlatformInput; null clears it. */
+  platform?: string | null;
 }
 
 export interface ReleaseWithEntries extends Release {
@@ -158,11 +162,11 @@ export async function createRelease(
 ): Promise<Release> {
   const result = await db
     .prepare(
-      `INSERT INTO releases (app_id, version, title, summary, release_date)
-       VALUES (?, ?, ?, ?, datetime(?))
+      `INSERT INTO releases (app_id, version, title, summary, release_date, platform)
+       VALUES (?, ?, ?, ?, datetime(?), ?)
        RETURNING *`,
     )
-    .bind(appId, data.version, data.title ?? '', data.summary ?? '', data.release_date ?? null)
+    .bind(appId, data.version, data.title ?? '', data.summary ?? '', data.release_date ?? null, data.platform ?? null)
     .first<Release>();
   return result!;
 }
@@ -186,7 +190,7 @@ export async function updateRelease(
   const fields: string[] = [];
   const params: unknown[] = [];
 
-  const allowedFields = ['version', 'title', 'summary', 'status', 'release_date'] as const;
+  const allowedFields = ['version', 'title', 'summary', 'status', 'release_date', 'platform'] as const;
 
   for (const field of allowedFields) {
     if (field in data) {
@@ -233,6 +237,24 @@ export async function updateRelease(
   }
 
   return getRelease(db, appId, id);
+}
+
+/**
+ * Every platform label the app's releases use, drafts included, most recently
+ * used first: the admin editor's suggestions, so people pick an existing
+ * label rather than type a near-duplicate.
+ */
+export async function listPlatformLabels(db: D1Database, appId: number): Promise<string[]> {
+  const result = await db
+    .prepare(
+      `SELECT platform FROM releases
+       WHERE app_id = ? AND platform IS NOT NULL
+       GROUP BY platform
+       ORDER BY MAX(COALESCE(release_date, published_at, created_at)) DESC, platform`,
+    )
+    .bind(appId)
+    .all<{ platform: string }>();
+  return result.results.map((r) => r.platform);
 }
 
 export async function deleteRelease(

@@ -34,6 +34,7 @@ import {
   ZONE_PURGE_BATCH_SIZE,
 } from '../src/services/cache.ts';
 import type { App } from '../src/db/schema.ts';
+import { createD1 } from './support/worker-env.ts';
 
 function makeApp(slug: string, isDefault: boolean, id = 1): App {
   return {
@@ -232,6 +233,70 @@ test('a page is cached under its URL without query parameters that do not change
     pageCacheKeyUrl('https://x.test/rivets?utm_source=a&before=20260304120000r12&x=1'),
     'https://x.test/rivets?before=20260304120000r12',
   );
+});
+
+test('the cache key keeps the platform, whatever order the parameters come in', () => {
+  assert.equal(pageCacheKeyUrl('https://x.test/?platform=mac&utm_source=a'), 'https://x.test/?platform=mac');
+  assert.equal(
+    pageCacheKeyUrl('https://x.test/rivets/embed.json?platform=iphone-ipad&ref=x&before=e12'),
+    pageCacheKeyUrl('https://x.test/rivets/embed.json?before=e12&platform=iphone-ipad'),
+  );
+  assert.notEqual(pageCacheKeyUrl('https://x.test/?platform=mac'), pageCacheKeyUrl('https://x.test/?platform=web'));
+  assert.notEqual(pageCacheKeyUrl('https://x.test/?platform=mac'), pageCacheKeyUrl('https://x.test/'));
+});
+
+test("a platform's first page is purged, so it keeps the long lifetime; its older pages don't", () => {
+  assert.equal(isOlderPage('https://x.test/?platform=mac'), false);
+  assert.equal(pageEdgeTtl(SECRETS, 'https://x.test/feed.xml?platform=mac'), PURGED_PAGE_EDGE_TTL_SECONDS);
+  assert.equal(pageEdgeTtl(SECRETS, 'https://x.test/?platform=mac&before=r3'), PUBLIC_PAGE_EDGE_TTL_SECONDS);
+});
+
+test('public page URLs add each platform\'s first pages, once per slug', () => {
+  const urls = publicPageUrls('https://x.test', makeApp('rivets', false, 2), ['Mac', 'mac', null, 'iPhone & iPad']);
+  assert.deepEqual(urls, [
+    'https://x.test/rivets',
+    'https://x.test/rivets/embed',
+    'https://x.test/rivets/embed.json',
+    'https://x.test/rivets/feed.xml',
+    'https://x.test/rivets?platform=mac',
+    'https://x.test/rivets/embed?platform=mac',
+    'https://x.test/rivets/embed.json?platform=mac',
+    'https://x.test/rivets/feed.xml?platform=mac',
+    'https://x.test/rivets?platform=iphone-ipad',
+    'https://x.test/rivets/embed?platform=iphone-ipad',
+    'https://x.test/rivets/embed.json?platform=iphone-ipad',
+    'https://x.test/rivets/feed.xml?platform=iphone-ipad',
+  ]);
+  const root = publicPageUrls('https://x.test', makeApp('default', true), ['Web']);
+  assert.ok(root.includes('https://x.test/?platform=web'));
+});
+
+test("purging an app drops the filtered pages of each of its platforms, and of one just removed", async () => {
+  await withRuntime(async (cache, calls) => {
+    const d1 = createD1();
+    d1.sqlite.exec(`INSERT INTO releases (app_id, version, status, platform) VALUES
+      (1, 'a', 'published', 'Mac'), (1, 'b', 'draft', 'Web'), (1, 'c', 'published', NULL)`);
+    d1.sqlite.exec("INSERT INTO apps (id, slug, name, is_default) VALUES (2, 'other', 'Other', 0)");
+    d1.sqlite.exec("INSERT INTO releases (app_id, version, status, platform) VALUES (2, 'd', 'published', 'Worker')");
+    const env = { ...SECRETS, DB: d1 as unknown as D1Database };
+    const base = 'https://changelog.example.com';
+
+    // Pages as the public router caches them, tracking parameters and all.
+    for (const url of [`${base}/?platform=mac&utm_source=x`, `${base}/feed.xml?platform=web`, `${base}/embed.json?platform=ios`]) {
+      await cachePage(new Request(url), new Response('page', { headers: { 'Cache-Control': pageCacheControl(env) } }));
+    }
+    await purgePublicCache(env, base, makeApp('default', true), ['iOS']);
+
+    assert.equal(cache.store.size, 0, 'every filtered copy is gone');
+    const files = calls.flatMap((c) => JSON.parse(String(c.init.body)).files as string[]);
+    for (const slug of ['mac', 'web', 'ios']) {
+      for (const path of ['/', '/embed', '/embed.json', '/feed.xml']) {
+        assert.ok(files.includes(`${base}${path}?platform=${slug}`), `${path}?platform=${slug}`);
+      }
+    }
+    assert.ok(!files.some((f) => f.includes('worker')), "another app's platforms are not this app's");
+    assert.equal(files.length, 16);
+  });
 });
 
 test('a tracking-tagged visit shares, and is purged with, the plain page', async () => {
